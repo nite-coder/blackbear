@@ -26,7 +26,7 @@ if err := fileProvider.Load(); err != nil {
     return err
 }
 
-stopAdd := config.AddProviderWithContext(ctx, fileProvider)
+stopAdd := config.AddProviderWithContext(ctx, fileProvider) // ctx 不可為 nil，否則 panic
 defer stopAdd()
 
 appID, err := config.String("app.id")
@@ -48,11 +48,11 @@ err = config.ScanStrict("web", &web) // 若設定檔出現未定義的鍵則回�
 3. 監看檔案變更並可停止
 ```go
 config.OnChangedEvent(func() error {
-    // 重新讀取設定
+    // 每次成功重讀後至少再執行一次；執行中若連續重讀可合併為一次，讀取當下最新設定
     return nil
 })
 
-stopWatch, err := fileProvider.Watch(ctx, file.WatchOptions{
+stopWatch, err := fileProvider.Watch(ctx, file.WatchOptions{ // ctx 不可為 nil，否則回傳錯誤
     Debounce: 2 * time.Second, // 預設值為 file.DefaultWatchDebounce (2s)
     Logger:   slog.Default(),
     OnError:  func(err error) { /* 處理重讀或監看錯誤 */ },
@@ -62,6 +62,8 @@ if err != nil {
 }
 defer stopWatch()
 ```
+
+- 在變更回呼或 `OnError` 內呼叫 `stop`／`RemoveAllPrividers` 時只取消而不等待自己返回；從外部 goroutine 呼叫時會等待進行中的回呼完成後才返回，且返回後不再開始新的回呼。
 
 ## 更新檢查
 `file.FileProvider` 採用快取與內容雜湊機制：內容相同時重讀不回傳錯誤也不觸發變更通知；僅在解碼成功時原子替換整份設定與原始內容。

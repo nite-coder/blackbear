@@ -422,8 +422,7 @@ func TestAddProviderWithContext_StopAndRemoveAll(t *testing.T) {
 	defer envStop()
 
 	stub := newStubProvider(map[string]interface{}{"k": "v1"})
-	ctx, cancel := context.WithCancel(context.Background())
-	stop := config.AddProviderWithContext(ctx, stub)
+	stop := config.AddProviderWithContext(context.Background(), stub)
 
 	stub.ch <- true
 	select {
@@ -433,7 +432,6 @@ func TestAddProviderWithContext_StopAndRemoveAll(t *testing.T) {
 	}
 	assert.Equal(t, int64(1), count.Load())
 
-	cancel()
 	stop()
 
 	select {
@@ -444,10 +442,104 @@ func TestAddProviderWithContext_StopAndRemoveAll(t *testing.T) {
 	assert.Never(t, func() bool {
 		return count.Load() > 1
 	}, 50*time.Millisecond, 5*time.Millisecond)
+}
 
-	stub2 := newStubProvider(map[string]interface{}{"k": "v2"})
-	config.AddProvider(stub2)
+func TestAddProviderWithContext_ParentContextCancelStops(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	t.Cleanup(config.RemoveAllPrividers)
 	config.RemoveAllPrividers()
+
+	var count atomic.Int64
+	changed := make(chan struct{}, 4)
+	config.OnChangedEvent(func() error {
+		count.Add(1)
+		changed <- struct{}{}
+		return nil
+	})
+	t.Cleanup(func() {
+		config.OnChangedEvent(nil)
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	stub := newStubProvider(map[string]interface{}{"k": "v1"})
+	_ = config.AddProviderWithContext(ctx, stub)
+
+	stub.ch <- true
+	select {
+	case <-changed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for change event")
+	}
+
+	cancel()
+	select {
+	case stub.ch <- true:
+	default:
+	}
+}
+
+func TestAddProviderWithContext_ExternalStopWaitsForRunningCallback(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	t.Cleanup(config.RemoveAllPrividers)
+	config.RemoveAllPrividers()
+
+	inCallback := make(chan struct{})
+	allowFinish := make(chan struct{})
+	var finished atomic.Bool
+	var calls atomic.Int64
+
+	config.OnChangedEvent(func() error {
+		if calls.Add(1) == 1 {
+			close(inCallback)
+			<-allowFinish
+			finished.Store(true)
+		}
+		return nil
+	})
+	t.Cleanup(func() {
+		config.OnChangedEvent(nil)
+	})
+
+	stub := newStubProvider(map[string]interface{}{"k": "v1"})
+	stop := config.AddProviderWithContext(context.Background(), stub)
+
+	stub.ch <- true
+	select {
+	case <-inCallback:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for callback entry")
+	}
+
+	stopDone := make(chan struct{})
+	go func() {
+		stop()
+		close(stopDone)
+	}()
+
+	assert.Never(t, func() bool {
+		select {
+		case <-stopDone:
+			return true
+		default:
+			return false
+		}
+	}, 50*time.Millisecond, 5*time.Millisecond)
+
+	close(allowFinish)
+	select {
+	case <-stopDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for stop")
+	}
+	assert.True(t, finished.Load())
+
+	select {
+	case stub.ch <- true:
+	default:
+	}
+	assert.Never(t, func() bool {
+		return calls.Load() > 1
+	}, 50*time.Millisecond, 5*time.Millisecond)
 }
 
 func TestRemoveAllProviders_InsideCallbackDoesNotDeadlock(t *testing.T) {
@@ -456,13 +548,15 @@ func TestRemoveAllProviders_InsideCallbackDoesNotDeadlock(t *testing.T) {
 	config.RemoveAllPrividers()
 
 	stub := newStubProvider(map[string]interface{}{"k": "v1"})
-	done := make(chan struct{})
+	removeReturned := make(chan struct{})
+	allowReturn := make(chan struct{})
 	var calls atomic.Int64
 
 	config.OnChangedEvent(func() error {
 		calls.Add(1)
 		config.RemoveAllPrividers()
-		close(done)
+		close(removeReturned)
+		<-allowReturn
 		return nil
 	})
 	t.Cleanup(func() {
@@ -473,10 +567,11 @@ func TestRemoveAllProviders_InsideCallbackDoesNotDeadlock(t *testing.T) {
 	stub.ch <- true
 
 	select {
-	case <-done:
+	case <-removeReturned:
 	case <-time.After(2 * time.Second):
 		t.Fatal("RemoveAllPrividers inside OnChangedEvent deadlocked")
 	}
+	close(allowReturn)
 
 	select {
 	case stub.ch <- true:
@@ -486,6 +581,127 @@ func TestRemoveAllProviders_InsideCallbackDoesNotDeadlock(t *testing.T) {
 	assert.Never(t, func() bool {
 		return calls.Load() > 1
 	}, 50*time.Millisecond, 5*time.Millisecond)
+}
+
+func TestRemoveAllProviders_ClearsProviders(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	t.Cleanup(config.RemoveAllPrividers)
+	config.RemoveAllPrividers()
+
+	stub := newStubProvider(map[string]interface{}{"k": "v1"})
+	config.AddProvider(stub)
+
+	val, err := config.String("k")
+	require.NoError(t, err)
+	assert.Equal(t, "v1", val)
+
+	config.RemoveAllPrividers()
+	_, err = config.String("k")
+	require.ErrorIs(t, err, config.ErrKeyNotFound)
+}
+
+func TestAddProvider_NilOnChangedEventDoesNotPanic(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	t.Cleanup(config.RemoveAllPrividers)
+	config.RemoveAllPrividers()
+	config.OnChangedEvent(nil)
+
+	ch := make(chan bool)
+	p := &unbufferedStubProvider{ch: ch, m: map[string]interface{}{"k": "v"}}
+	stop := config.AddProviderWithContext(context.Background(), p)
+	defer stop()
+
+	select {
+	case ch <- true:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out sending first notification")
+	}
+	select {
+	case ch <- true:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out sending second notification")
+	}
+}
+
+type unbufferedStubProvider struct {
+	ch chan bool
+	m  map[string]interface{}
+}
+
+func (u *unbufferedStubProvider) NotifyChange() chan bool {
+	return u.ch
+}
+
+func (u *unbufferedStubProvider) Get(key string) (interface{}, error) {
+	val, ok := u.m[key]
+	if !ok {
+		return nil, config.ErrKeyNotFound
+	}
+	return val, nil
+}
+
+func TestAddProviderWithContext_NilContextPanics(t *testing.T) {
+	t.Cleanup(config.RemoveAllPrividers)
+	config.RemoveAllPrividers()
+
+	stub := newStubProvider(map[string]interface{}{"k": "v"})
+	require.PanicsWithValue(t, "config: nil context", func() {
+		//nolint:staticcheck // verify nil context guard
+		config.AddProviderWithContext(nil, stub)
+	})
+}
+
+func TestScan_WeaklyTypedAndFallbackAndErrors(t *testing.T) {
+	t.Cleanup(config.RemoveAllPrividers)
+
+	t.Run("weakly typed string to int", func(t *testing.T) {
+		config.RemoveAllPrividers()
+		fp := file.New()
+		require.NoError(t, fp.LoadContent("web:\n  port: \"8080\"\n  ping: \"true\"\n"))
+		config.AddProvider(fp)
+
+		var w Web
+		require.NoError(t, config.Scan("web", &w))
+		assert.Equal(t, 8080, w.Port)
+		assert.True(t, w.Ping)
+	})
+
+	t.Run("falls back to second provider", func(t *testing.T) {
+		config.RemoveAllPrividers()
+		p1 := newStubProvider(map[string]interface{}{"other": "x"})
+		p2 := newStubProvider(map[string]interface{}{
+			"web": map[string]interface{}{"port": 9090, "ping": true},
+		})
+		config.AddProvider(p1)
+		config.AddProvider(p2)
+
+		var w Web
+		require.NoError(t, config.Scan("web", &w))
+		assert.Equal(t, 9090, w.Port)
+	})
+
+	t.Run("missing key wraps ErrKeyNotFound", func(t *testing.T) {
+		config.RemoveAllPrividers()
+		fp := file.New()
+		require.NoError(t, fp.LoadContent("a: 1\n"))
+		config.AddProvider(fp)
+
+		var w Web
+		err := config.Scan("missing", &w)
+		require.Error(t, err)
+		require.ErrorIs(t, err, config.ErrKeyNotFound)
+	})
+
+	t.Run("decode error is returned", func(t *testing.T) {
+		config.RemoveAllPrividers()
+		fp := file.New()
+		require.NoError(t, fp.LoadContent("web:\n  port: not-an-int\n"))
+		config.AddProvider(fp)
+
+		var w Web
+		err := config.Scan("web", &w)
+		require.Error(t, err)
+	})
 }
 
 func TestConfig_ConcurrentProvidersAndScan(t *testing.T) {
@@ -502,40 +718,38 @@ func TestConfig_ConcurrentProvidersAndScan(t *testing.T) {
 	stop := config.AddProviderWithContext(context.Background(), stub)
 	defer stop()
 
+	const iterations = 200
 	stopCh := make(chan struct{})
-	var wg sync.WaitGroup
+	var readersWg sync.WaitGroup
+	var writersWg sync.WaitGroup
 
-	wg.Add(1)
+	writersWg.Add(1)
 	go func() {
-		defer wg.Done()
-		for {
+		defer writersWg.Done()
+		for i := 0; i < iterations; i++ {
+			config.OnChangedEvent(func() error {
+				_, _ = config.String("env")
+				return nil
+			})
+			extra := newStubProvider(map[string]interface{}{"extra": "1"})
+			stopExtra := config.AddProviderWithContext(context.Background(), extra)
+			stopExtra()
+			stub.set(map[string]interface{}{
+				"web": map[string]interface{}{"port": 10081, "ping": false},
+				"env": "staging",
+			})
 			select {
-			case <-stopCh:
-				return
+			case stub.ch <- true:
 			default:
-				config.OnChangedEvent(func() error {
-					_, _ = config.String("env")
-					return nil
-				})
-				extra := newStubProvider(map[string]interface{}{"extra": "1"})
-				stopExtra := config.AddProviderWithContext(context.Background(), extra)
-				stopExtra()
-				stub.set(map[string]interface{}{
-					"web": map[string]interface{}{"port": 10081, "ping": false},
-					"env": "staging",
-				})
-				select {
-				case stub.ch <- true:
-				default:
-				}
 			}
 		}
+		close(stopCh)
 	}()
 
 	for i := 0; i < 4; i++ {
-		wg.Add(1)
+		readersWg.Add(1)
 		go func() {
-			defer wg.Done()
+			defer readersWg.Done()
 			for {
 				select {
 				case <-stopCh:
@@ -551,9 +765,6 @@ func TestConfig_ConcurrentProvidersAndScan(t *testing.T) {
 		}()
 	}
 
-	timer := time.NewTimer(150 * time.Millisecond)
-	defer timer.Stop()
-	<-timer.C
-	close(stopCh)
-	wg.Wait()
+	writersWg.Wait()
+	readersWg.Wait()
 }

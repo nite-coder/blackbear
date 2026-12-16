@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -219,6 +221,7 @@ func TestLoad_InvalidContentPreservesState(t *testing.T) {
 	p := New()
 	p.AddPath(dir)
 	require.NoError(t, p.Load())
+	origHash := p.contentHash
 
 	require.NoError(t, os.WriteFile(path, []byte("a: 3\nb: [unclosed\n"), 0o600))
 	err := p.Load()
@@ -228,6 +231,7 @@ func TestLoad_InvalidContentPreservesState(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 2, val)
 	assert.Equal(t, valid, p.Content())
+	assert.Equal(t, origHash, p.contentHash)
 }
 
 func TestLoad_SameContentReturnsNil(t *testing.T) {
@@ -243,7 +247,7 @@ func TestLoad_SameContentReturnsNil(t *testing.T) {
 	require.NoError(t, p.Load())
 }
 
-func setupWatchedConfig(t *testing.T, dir string, initial string, opts WatchOptions) (*FileProvider, <-chan struct{}, *atomic.Int64, func()) {
+func setupWatchedConfig(t *testing.T, dir string, opts WatchOptions) (*FileProvider, <-chan struct{}, *atomic.Int64, func()) {
 	t.Helper()
 
 	t.Cleanup(config.RemoveAllPrividers)
@@ -274,7 +278,6 @@ func setupWatchedConfig(t *testing.T, dir string, initial string, opts WatchOpti
 	}
 	t.Cleanup(stop)
 
-	_ = initial
 	return p, changed, &count, stop
 }
 
@@ -338,6 +341,30 @@ func TestWatch_StopAndContextCancel(t *testing.T) {
 	}, 60*time.Millisecond, 5*time.Millisecond)
 }
 
+func TestWatch_ParentContextCancelStops(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "app.yml")
+	require.NoError(t, os.WriteFile(path, []byte("a: 1\n"), 0o600))
+
+	p := New()
+	p.AddPath(dir)
+	require.NoError(t, p.Load())
+
+	ctx, cancel := context.WithCancel(context.Background())
+	_, err := p.Watch(ctx, WatchOptions{Debounce: 20 * time.Millisecond})
+	require.NoError(t, err)
+
+	cancel()
+	select {
+	case _, ok := <-p.NotifyChange():
+		require.False(t, ok)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for NotifyChange to close after parent ctx cancel")
+	}
+}
+
 func TestWatch_SetupErrorsReturnError(t *testing.T) {
 	t.Parallel()
 
@@ -350,21 +377,47 @@ func TestWatch_SetupErrorsReturnError(t *testing.T) {
 	require.ErrorIs(t, err, config.ErrFileNotFound)
 }
 
+func TestWatch_NilContextReturnsError(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "app.yml"), []byte("a: 1\n"), 0o600))
+
+	p := New()
+	p.AddPath(dir)
+	require.NoError(t, p.Load())
+
+	//nolint:staticcheck // verify nil context guard
+	stop, err := p.Watch(nil, WatchOptions{Debounce: 20 * time.Millisecond})
+	require.Error(t, err)
+	assert.Nil(t, stop)
+}
+
 func TestWatchConfig_LegacyCompat(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
 	missing := New()
 	missing.AddPath(t.TempDir())
 	err := missing.WatchConfig()
 	require.ErrorIs(t, err, config.ErrFileNotFound)
 
-	dir := t.TempDir()
-	path := filepath.Join(dir, "app.yml")
+	subDir := filepath.Join(t.TempDir(), "cfg")
+	require.NoError(t, os.MkdirAll(subDir, 0o750))
+	path := filepath.Join(subDir, "app.yml")
 	require.NoError(t, os.WriteFile(path, []byte("a: 1\n"), 0o600))
 
 	p := New()
-	p.AddPath(dir)
+	p.AddPath(subDir)
 	require.NoError(t, p.Load())
 	require.NoError(t, p.WatchConfig())
-	t.Cleanup(p.stop)
+
+	require.NoError(t, os.RemoveAll(subDir))
+	select {
+	case _, ok := <-p.NotifyChange():
+		require.False(t, ok)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for WatchConfig to stop after watched dir removed")
+	}
 }
 
 func TestWatch_RuntimeErrorsReportedViaLoggerAndCallback(t *testing.T) {
@@ -385,13 +438,14 @@ func TestWatch_RuntimeErrorsReportedViaLoggerAndCallback(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(&syncBuffer{mu: &slogMu, buf: &slogBuf}, nil))
 
 	errCh := make(chan error, 4)
-	p, changed, count, _ := setupWatchedConfig(t, dir, valid, WatchOptions{
+	p, changed, count, _ := setupWatchedConfig(t, dir, WatchOptions{
 		Debounce: 20 * time.Millisecond,
 		Logger:   logger,
 		OnError: func(err error) {
 			errCh <- err
 		},
 	})
+	origHash := p.contentHash
 
 	require.NoError(t, os.WriteFile(path, []byte("a: [broken\n"), 0o600))
 
@@ -413,6 +467,7 @@ func TestWatch_RuntimeErrorsReportedViaLoggerAndCallback(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 1, val)
 	assert.Equal(t, valid, p.Content())
+	assert.Equal(t, origHash, p.contentHash)
 
 	slogMu.Lock()
 	logged := slogBuf.String()
@@ -437,22 +492,20 @@ func TestWatch_InPlaceWrite(t *testing.T) {
 	path := filepath.Join(dir, "app.yml")
 	require.NoError(t, os.WriteFile(path, []byte("a: 1\n"), 0o600))
 
-	p, changed, count, _ := setupWatchedConfig(t, dir, "a: 1\n", WatchOptions{
-		Debounce: 20 * time.Millisecond,
+	p, _, count, _ := setupWatchedConfig(t, dir, WatchOptions{
+		Debounce: 25 * time.Millisecond,
 	})
 
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "unrelated.yml"), []byte("x: 9\n"), 0o600))
 	require.NoError(t, os.WriteFile(path, []byte("a: 2\n"), 0o600))
 
-	waitForEvent(t, changed)
+	require.Eventually(t, func() bool {
+		val, getErr := p.Get("a")
+		return getErr == nil && val == 2 && count.Load() >= 1
+	}, 3*time.Second, 5*time.Millisecond)
 	assert.Equal(t, int64(1), count.Load())
 	assert.Never(t, func() bool {
 		return count.Load() > 1
 	}, 60*time.Millisecond, 5*time.Millisecond)
-
-	val, err := p.Get("a")
-	require.NoError(t, err)
-	assert.Equal(t, 2, val)
 }
 
 func TestWatch_AtomicTempRename(t *testing.T) {
@@ -460,7 +513,7 @@ func TestWatch_AtomicTempRename(t *testing.T) {
 	path := filepath.Join(dir, "app.yml")
 	require.NoError(t, os.WriteFile(path, []byte("a: 1\n"), 0o600))
 
-	p, changed, count, _ := setupWatchedConfig(t, dir, "a: 1\n", WatchOptions{
+	p, _, count, _ := setupWatchedConfig(t, dir, WatchOptions{
 		Debounce: 20 * time.Millisecond,
 	})
 
@@ -468,15 +521,13 @@ func TestWatch_AtomicTempRename(t *testing.T) {
 	require.NoError(t, os.WriteFile(tmpPath, []byte("a: 2\n"), 0o600))
 	require.NoError(t, os.Rename(tmpPath, path))
 
-	waitForEvent(t, changed)
-	assert.Equal(t, int64(1), count.Load())
+	require.Eventually(t, func() bool {
+		val, getErr := p.Get("a")
+		return getErr == nil && val == 2 && count.Load() == 1
+	}, 3*time.Second, 5*time.Millisecond)
 	assert.Never(t, func() bool {
 		return count.Load() > 1
 	}, 60*time.Millisecond, 5*time.Millisecond)
-
-	val, err := p.Get("a")
-	require.NoError(t, err)
-	assert.Equal(t, 2, val)
 }
 
 func TestWatch_EditorBackupRename(t *testing.T) {
@@ -484,7 +535,7 @@ func TestWatch_EditorBackupRename(t *testing.T) {
 	path := filepath.Join(dir, "app.yml")
 	require.NoError(t, os.WriteFile(path, []byte("a: 1\n"), 0o600))
 
-	p, changed, count, _ := setupWatchedConfig(t, dir, "a: 1\n", WatchOptions{
+	p, _, count, _ := setupWatchedConfig(t, dir, WatchOptions{
 		Debounce: 20 * time.Millisecond,
 	})
 
@@ -495,15 +546,13 @@ func TestWatch_EditorBackupRename(t *testing.T) {
 	require.NoError(t, os.Rename(tmpPath, path))
 	require.NoError(t, os.Remove(backup))
 
-	waitForEvent(t, changed)
-	assert.Equal(t, int64(1), count.Load())
+	require.Eventually(t, func() bool {
+		val, getErr := p.Get("a")
+		return getErr == nil && val == 2 && count.Load() == 1
+	}, 3*time.Second, 5*time.Millisecond)
 	assert.Never(t, func() bool {
 		return count.Load() > 1
 	}, 60*time.Millisecond, 5*time.Millisecond)
-
-	val, err := p.Get("a")
-	require.NoError(t, err)
-	assert.Equal(t, 2, val)
 }
 
 func TestWatch_SymlinkDataSwap(t *testing.T) {
@@ -516,7 +565,7 @@ func TestWatch_SymlinkDataSwap(t *testing.T) {
 	require.NoError(t, os.Symlink("..v1", dataLink))
 	require.NoError(t, os.Symlink(filepath.Join("..data", "app.yml"), filepath.Join(dir, "app.yml")))
 
-	p, changed, count, _ := setupWatchedConfig(t, dir, "a: 1\n", WatchOptions{
+	p, _, count, _ := setupWatchedConfig(t, dir, WatchOptions{
 		Debounce: 20 * time.Millisecond,
 	})
 
@@ -528,15 +577,13 @@ func TestWatch_SymlinkDataSwap(t *testing.T) {
 	require.NoError(t, os.Symlink("..v2", tmpLink))
 	require.NoError(t, os.Rename(tmpLink, dataLink))
 
-	waitForEvent(t, changed)
-	assert.Equal(t, int64(1), count.Load())
+	require.Eventually(t, func() bool {
+		val, getErr := p.Get("a")
+		return getErr == nil && val == 2 && count.Load() == 1
+	}, 3*time.Second, 5*time.Millisecond)
 	assert.Never(t, func() bool {
 		return count.Load() > 1
 	}, 60*time.Millisecond, 5*time.Millisecond)
-
-	val, err := p.Get("a")
-	require.NoError(t, err)
-	assert.Equal(t, 2, val)
 }
 
 func TestWatch_TrailingDebounceCoalescesBurst(t *testing.T) {
@@ -546,7 +593,7 @@ func TestWatch_TrailingDebounceCoalescesBurst(t *testing.T) {
 	path := filepath.Join(dir, "app.yml")
 	require.NoError(t, os.WriteFile(path, []byte("a: 1\n"), 0o600))
 
-	p, changed, count, _ := setupWatchedConfig(t, dir, "a: 1\n", WatchOptions{
+	p, _, count, _ := setupWatchedConfig(t, dir, WatchOptions{
 		Debounce: 60 * time.Millisecond,
 	})
 
@@ -554,12 +601,11 @@ func TestWatch_TrailingDebounceCoalescesBurst(t *testing.T) {
 		require.NoError(t, os.WriteFile(path, []byte(body), 0o600))
 	}
 
-	waitForEvent(t, changed)
+	require.Eventually(t, func() bool {
+		val, getErr := p.Get("a")
+		return getErr == nil && val == 6 && count.Load() >= 1
+	}, 3*time.Second, 5*time.Millisecond)
 	assert.Equal(t, int64(1), count.Load())
-
-	val, err := p.Get("a")
-	require.NoError(t, err)
-	assert.Equal(t, 6, val)
 
 	assert.Never(t, func() bool {
 		return count.Load() > 1
@@ -572,12 +618,13 @@ func TestWatch_InvalidContentThenRecover(t *testing.T) {
 	require.NoError(t, os.WriteFile(path, []byte("a: 1\n"), 0o600))
 
 	errCh := make(chan error, 4)
-	p, changed, count, _ := setupWatchedConfig(t, dir, "a: 1\n", WatchOptions{
+	p, changed, count, _ := setupWatchedConfig(t, dir, WatchOptions{
 		Debounce: 20 * time.Millisecond,
 		OnError: func(err error) {
 			errCh <- err
 		},
 	})
+	origHash := p.contentHash
 
 	require.NoError(t, os.WriteFile(path, []byte("a: [broken\n"), 0o600))
 	select {
@@ -589,6 +636,7 @@ func TestWatch_InvalidContentThenRecover(t *testing.T) {
 
 	assert.Equal(t, int64(0), count.Load())
 	assert.Equal(t, "a: 1\n", p.Content())
+	assert.Equal(t, origHash, p.contentHash)
 
 	require.NoError(t, os.WriteFile(path, []byte("a: 2\n"), 0o600))
 	waitForEvent(t, changed)
@@ -599,13 +647,49 @@ func TestWatch_InvalidContentThenRecover(t *testing.T) {
 	assert.Equal(t, 2, val)
 }
 
+func TestWatch_SameInvalidContentReportsErrorAgain(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "app.yml")
+	require.NoError(t, os.WriteFile(path, []byte("a: 1\n"), 0o600))
+
+	errCh := make(chan error, 4)
+	p, _, count, _ := setupWatchedConfig(t, dir, WatchOptions{
+		Debounce: 15 * time.Millisecond,
+		OnError: func(err error) {
+			errCh <- err
+		},
+	})
+	origHash := p.contentHash
+
+	badYAML := []byte("a: [broken\n")
+	require.NoError(t, os.WriteFile(path, badYAML, 0o600))
+	select {
+	case err := <-errCh:
+		require.Error(t, err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for first error")
+	}
+
+	require.NoError(t, os.WriteFile(path, badYAML, 0o600))
+	select {
+	case err := <-errCh:
+		require.Error(t, err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for second error on same invalid content")
+	}
+
+	assert.Equal(t, int64(0), count.Load())
+	assert.Equal(t, "a: 1\n", p.Content())
+	assert.Equal(t, origHash, p.contentHash)
+}
+
 func TestWatch_SameContentEmitsNoEventOrError(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "app.yml")
 	require.NoError(t, os.WriteFile(path, []byte("a: 1\n"), 0o600))
 
 	var errCount atomic.Int64
-	p, changed, count, _ := setupWatchedConfig(t, dir, "a: 1\n", WatchOptions{
+	p, _, count, _ := setupWatchedConfig(t, dir, WatchOptions{
 		Debounce: 20 * time.Millisecond,
 		OnError: func(error) {
 			errCount.Add(1)
@@ -618,13 +702,496 @@ func TestWatch_SameContentEmitsNoEventOrError(t *testing.T) {
 	}, 80*time.Millisecond, 5*time.Millisecond)
 
 	require.NoError(t, os.WriteFile(path, []byte("a: 2\n"), 0o600))
-	waitForEvent(t, changed)
-	assert.Equal(t, int64(1), count.Load())
+	require.Eventually(t, func() bool {
+		val, getErr := p.Get("a")
+		return getErr == nil && val == 2 && count.Load() == 1
+	}, 3*time.Second, 5*time.Millisecond)
 	assert.Equal(t, int64(0), errCount.Load())
+}
+
+func TestWatch_DirectoryRemovedStopsWatch(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	subDir := filepath.Join(t.TempDir(), "watched")
+	require.NoError(t, os.MkdirAll(subDir, 0o750))
+	path := filepath.Join(subDir, "app.yml")
+	require.NoError(t, os.WriteFile(path, []byte("a: 1\n"), 0o600))
+
+	p := New()
+	p.AddPath(subDir)
+	require.NoError(t, p.Load())
+
+	var errCount atomic.Int64
+	errCh := make(chan error, 4)
+	stop, err := p.Watch(context.Background(), WatchOptions{
+		Debounce: 20 * time.Millisecond,
+		OnError: func(watchErr error) {
+			errCount.Add(1)
+			errCh <- watchErr
+		},
+	})
+	require.NoError(t, err)
+	t.Cleanup(stop)
+
+	require.NoError(t, os.RemoveAll(subDir))
+
+	select {
+	case watchErr := <-errCh:
+		require.Error(t, watchErr)
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for directory removal error")
+	}
+
+	select {
+	case _, ok := <-p.NotifyChange():
+		require.False(t, ok)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for NotifyChange to close")
+	}
+
+	assert.Equal(t, int64(1), errCount.Load())
+	assert.Never(t, func() bool {
+		return errCount.Load() > 1
+	}, 60*time.Millisecond, 5*time.Millisecond)
+
+	stop()
+}
+
+func TestWatch_FileRemovedThenRestored(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "app.yml")
+	require.NoError(t, os.WriteFile(path, []byte("a: 1\n"), 0o600))
+
+	errCh := make(chan error, 4)
+	p, changed, count, _ := setupWatchedConfig(t, dir, WatchOptions{
+		Debounce: 20 * time.Millisecond,
+		OnError: func(err error) {
+			errCh <- err
+		},
+	})
+
+	require.NoError(t, os.Remove(path))
+	select {
+	case err := <-errCh:
+		require.Error(t, err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for error after file removal")
+	}
 
 	val, err := p.Get("a")
 	require.NoError(t, err)
-	assert.Equal(t, 2, val)
+	assert.Equal(t, 1, val)
+	assert.Equal(t, int64(0), count.Load())
+
+	require.NoError(t, os.WriteFile(path, []byte("a: 2\n"), 0o600))
+	waitForEvent(t, changed)
+	require.Eventually(t, func() bool {
+		v, getErr := p.Get("a")
+		return getErr == nil && v == 2
+	}, 2*time.Second, 5*time.Millisecond)
+	assert.Equal(t, int64(1), count.Load())
+}
+
+func TestWatch_FileRenamedAwayThenRestored(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "app.yml")
+	awayPath := filepath.Join(dir, "app.yml.away")
+	require.NoError(t, os.WriteFile(path, []byte("a: 1\n"), 0o600))
+
+	errCh := make(chan error, 4)
+	p, changed, count, _ := setupWatchedConfig(t, dir, WatchOptions{
+		Debounce: 20 * time.Millisecond,
+		OnError: func(err error) {
+			errCh <- err
+		},
+	})
+
+	require.NoError(t, os.Rename(path, awayPath))
+	select {
+	case err := <-errCh:
+		require.Error(t, err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for error after rename away")
+	}
+
+	val, err := p.Get("a")
+	require.NoError(t, err)
+	assert.Equal(t, 1, val)
+	assert.Equal(t, int64(0), count.Load())
+
+	require.NoError(t, os.WriteFile(awayPath, []byte("a: 2\n"), 0o600))
+	require.NoError(t, os.Rename(awayPath, path))
+	waitForEvent(t, changed)
+	require.Eventually(t, func() bool {
+		v, getErr := p.Get("a")
+		return getErr == nil && v == 2
+	}, 2*time.Second, 5*time.Millisecond)
+	assert.Equal(t, int64(1), count.Load())
+}
+
+func TestWatch_OnErrorCallsStopDoesNotDeadlock(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "app.yml")
+	require.NoError(t, os.WriteFile(path, []byte("a: 1\n"), 0o600))
+
+	p := New()
+	p.AddPath(dir)
+	require.NoError(t, p.Load())
+
+	stopReturned := make(chan struct{})
+	allowReturn := make(chan struct{})
+	var stopMu sync.Mutex
+	var stopFn func()
+	var errCalls atomic.Int64
+
+	stop, err := p.Watch(context.Background(), WatchOptions{
+		Debounce: 15 * time.Millisecond,
+		OnError: func(error) {
+			if errCalls.Add(1) == 1 {
+				stopMu.Lock()
+				fn := stopFn
+				stopMu.Unlock()
+				fn()
+				close(stopReturned)
+				<-allowReturn
+			}
+		},
+	})
+	require.NoError(t, err)
+	stopMu.Lock()
+	stopFn = stop
+	stopMu.Unlock()
+	t.Cleanup(stop)
+
+	require.NoError(t, os.WriteFile(path, []byte("a: [broken\n"), 0o600))
+
+	select {
+	case <-stopReturned:
+	case <-time.After(3 * time.Second):
+		t.Fatal("stop inside OnError deadlocked")
+	}
+
+	close(allowReturn)
+	stop()
+
+	require.NoError(t, os.WriteFile(path, []byte("a: [still-broken\n"), 0o600))
+	assert.Never(t, func() bool {
+		return errCalls.Load() > 1
+	}, 60*time.Millisecond, 5*time.Millisecond)
+}
+
+func TestWatch_ExternalStopWaitsForRunningOnError(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "app.yml")
+	require.NoError(t, os.WriteFile(path, []byte("a: 1\n"), 0o600))
+
+	p := New()
+	p.AddPath(dir)
+	require.NoError(t, p.Load())
+
+	inCallback := make(chan struct{})
+	allowFinish := make(chan struct{})
+	var finished atomic.Bool
+	var errCalls atomic.Int64
+
+	stop, err := p.Watch(context.Background(), WatchOptions{
+		Debounce: 15 * time.Millisecond,
+		OnError: func(error) {
+			if errCalls.Add(1) == 1 {
+				close(inCallback)
+				<-allowFinish
+				finished.Store(true)
+			}
+		},
+	})
+	require.NoError(t, err)
+	t.Cleanup(stop)
+
+	require.NoError(t, os.WriteFile(path, []byte("a: [broken\n"), 0o600))
+
+	select {
+	case <-inCallback:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for OnError entry")
+	}
+
+	stopDone := make(chan struct{})
+	go func() {
+		stop()
+		close(stopDone)
+	}()
+
+	assert.Never(t, func() bool {
+		select {
+		case <-stopDone:
+			return true
+		default:
+			return false
+		}
+	}, 50*time.Millisecond, 5*time.Millisecond)
+
+	close(allowFinish)
+	select {
+	case <-stopDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for external stop")
+	}
+	assert.True(t, finished.Load())
+}
+
+func TestWatch_BlockedCallbackCoalescesAndRerunsWithLatestValue(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "app.yml")
+	require.NoError(t, os.WriteFile(path, []byte("a: v1\n"), 0o600))
+
+	t.Cleanup(config.RemoveAllPrividers)
+	t.Cleanup(func() {
+		config.OnChangedEvent(nil)
+	})
+	config.RemoveAllPrividers()
+
+	p := New()
+	p.AddPath(dir)
+	require.NoError(t, p.Load())
+
+	firstStarted := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	seenValues := make(chan string, 8)
+	var calls atomic.Int64
+
+	config.OnChangedEvent(func() error {
+		if calls.Add(1) == 1 {
+			close(firstStarted)
+			<-releaseFirst
+		}
+		val, getErr := config.String("a")
+		if getErr == nil {
+			seenValues <- val
+		}
+		return nil
+	})
+	stopAdd := config.AddProviderWithContext(context.Background(), p)
+	t.Cleanup(stopAdd)
+
+	stopWatch, err := p.Watch(context.Background(), WatchOptions{Debounce: 15 * time.Millisecond})
+	require.NoError(t, err)
+	t.Cleanup(stopWatch)
+
+	require.NoError(t, os.WriteFile(path, []byte("a: v2\n"), 0o600))
+	select {
+	case <-firstStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for first callback")
+	}
+
+	require.NoError(t, os.WriteFile(path, []byte("a: v3\n"), 0o600))
+	require.Eventually(t, func() bool {
+		v, getErr := p.Get("a")
+		return getErr == nil && v == "v3"
+	}, 3*time.Second, 5*time.Millisecond)
+
+	require.NoError(t, os.WriteFile(path, []byte("a: v4\n"), 0o600))
+	require.Eventually(t, func() bool {
+		v, getErr := p.Get("a")
+		return getErr == nil && v == "v4"
+	}, 3*time.Second, 5*time.Millisecond)
+
+	close(releaseFirst)
+
+	var last string
+	require.Eventually(t, func() bool {
+		for {
+			select {
+			case v := <-seenValues:
+				last = v
+			default:
+				return calls.Load() >= 2 && last == "v4"
+			}
+		}
+	}, 3*time.Second, 5*time.Millisecond)
+}
+
+func TestWatch_FixedPathAcrossMultipleAddPaths(t *testing.T) {
+	d1 := t.TempDir()
+	d2 := t.TempDir()
+	p2 := filepath.Join(d2, "app.yml")
+	require.NoError(t, os.WriteFile(p2, []byte("a: 1\n"), 0o600))
+
+	t.Cleanup(config.RemoveAllPrividers)
+	t.Cleanup(func() {
+		config.OnChangedEvent(nil)
+	})
+	config.RemoveAllPrividers()
+
+	p := New()
+	p.AddPath(d1)
+	p.AddPath(d2)
+	require.NoError(t, p.Load())
+
+	changed := make(chan struct{}, 4)
+	config.OnChangedEvent(func() error {
+		changed <- struct{}{}
+		return nil
+	})
+	stopAdd := config.AddProviderWithContext(context.Background(), p)
+	t.Cleanup(stopAdd)
+
+	stopWatch, err := p.Watch(context.Background(), WatchOptions{Debounce: 20 * time.Millisecond})
+	require.NoError(t, err)
+	t.Cleanup(stopWatch)
+
+	require.NoError(t, os.WriteFile(filepath.Join(d1, "app.yml"), []byte("a: 999\n"), 0o600))
+	require.NoError(t, os.WriteFile(p2, []byte("a: 2\n"), 0o600))
+
+	waitForEvent(t, changed)
+	require.Eventually(t, func() bool {
+		v, getErr := p.Get("a")
+		return getErr == nil && v == 2
+	}, 3*time.Second, 5*time.Millisecond)
+
+	require.NoError(t, p.Load())
+	v, err := p.Get("a")
+	require.NoError(t, err)
+	assert.Equal(t, 2, v)
+}
+
+func TestWatch_UnrelatedFileIgnored(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "app.yml")
+	require.NoError(t, os.WriteFile(path, []byte("a: 1\n"), 0o600))
+
+	errCh := make(chan error, 4)
+	var errCount atomic.Int64
+	_, _, count, _ := setupWatchedConfig(t, dir, WatchOptions{
+		Debounce: 15 * time.Millisecond,
+		OnError: func(err error) {
+			errCount.Add(1)
+			errCh <- err
+		},
+	})
+
+	require.NoError(t, os.WriteFile(path, []byte("a: [broken\n"), 0o600))
+	select {
+	case <-errCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for error")
+	}
+	assert.Equal(t, int64(1), errCount.Load())
+
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "other.yml"), []byte("x: 1\n"), 0o600))
+	assert.Never(t, func() bool {
+		return errCount.Load() > 1 || count.Load() > 0
+	}, 60*time.Millisecond, 5*time.Millisecond)
+}
+
+func TestWatch_ConcurrentLoadAndWatchReload(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "app.yml")
+	var pad strings.Builder
+	for i := 0; i < 40; i++ {
+		fmt.Fprintf(&pad, "pad_%02d: value_%02d\n", i, i)
+	}
+	padding := pad.String()
+	require.NoError(t, os.WriteFile(path, []byte(fmt.Sprintf("a: 0\n%s", padding)), 0o600))
+
+	p := New()
+	p.AddPath(dir)
+	require.NoError(t, p.Load())
+
+	stop, err := p.Watch(context.Background(), WatchOptions{Debounce: 5 * time.Millisecond})
+	require.NoError(t, err)
+	t.Cleanup(stop)
+
+	const rounds = 120
+	stopCh := make(chan struct{})
+	var loadersWg sync.WaitGroup
+	var writerWg sync.WaitGroup
+	var regressed atomic.Bool
+
+	for i := 0; i < 4; i++ {
+		loadersWg.Add(1)
+		go func() {
+			defer loadersWg.Done()
+			for {
+				select {
+				case <-stopCh:
+					return
+				default:
+					_ = p.Load()
+				}
+			}
+		}()
+	}
+
+	loadersWg.Add(1)
+	go func() {
+		defer loadersWg.Done()
+		prev := 0
+		for {
+			select {
+			case <-stopCh:
+				return
+			default:
+				v, getErr := p.Get("a")
+				if getErr == nil {
+					if cur, ok := v.(int); ok {
+						if cur < prev {
+							regressed.Store(true)
+						}
+						if cur > prev {
+							prev = cur
+						}
+					}
+				}
+			}
+		}
+	}()
+
+	writerWg.Add(1)
+	go func() {
+		defer writerWg.Done()
+		tmpPath := filepath.Join(dir, "app.yml.tmp")
+		for i := 1; i <= rounds; i++ {
+			body := fmt.Sprintf("a: %d\n%s", i, padding)
+			_ = os.WriteFile(tmpPath, []byte(body), 0o600)
+			_ = os.Rename(tmpPath, path)
+		}
+		close(stopCh)
+	}()
+
+	writerWg.Wait()
+	loadersWg.Wait()
+
+	assert.False(t, regressed.Load())
+	require.NoError(t, p.Load())
+	val, err := p.Get("a")
+	require.NoError(t, err)
+	assert.Equal(t, rounds, val)
+	assert.Equal(t, fmt.Sprintf("a: %d\n%s", rounds, padding), p.Content())
+}
+
+func TestFileProvider_DefaultPathWhenNoAddPath(t *testing.T) {
+	origWD, err := os.Getwd()
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_ = os.Chdir(origWD)
+	})
+
+	dir := t.TempDir()
+	cfgDir := filepath.Join(dir, "config")
+	require.NoError(t, os.MkdirAll(cfgDir, 0o750))
+	require.NoError(t, os.WriteFile(filepath.Join(cfgDir, "app.yml"), []byte("a: 77\n"), 0o600))
+	require.NoError(t, os.Chdir(dir))
+
+	p := New()
+	require.NoError(t, p.Load())
+	val, err := p.Get("a")
+	require.NoError(t, err)
+	assert.Equal(t, 77, val)
 }
 
 func TestWatch_LoadAfterStopDoesNotPanic(t *testing.T) {
@@ -706,13 +1273,36 @@ func TestWatch_SecondCallReturnsError(t *testing.T) {
 
 	secondStop, secondErr := p.Watch(context.Background(), WatchOptions{Debounce: 20 * time.Millisecond})
 	require.Error(t, secondErr)
+	assert.Contains(t, secondErr.Error(), "already running")
 	assert.Nil(t, secondStop)
 
 	stop()
 
 	thirdStop, thirdErr := p.Watch(context.Background(), WatchOptions{Debounce: 20 * time.Millisecond})
 	require.Error(t, thirdErr)
+	assert.Contains(t, thirdErr.Error(), "already stopped")
 	assert.Nil(t, thirdStop)
+}
+
+func TestEffectiveDebounce(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name  string
+		input time.Duration
+		want  time.Duration
+	}{
+		{name: "zero defaults to 2s", input: 0, want: DefaultWatchDebounce},
+		{name: "negative defaults to 2s", input: -time.Second, want: DefaultWatchDebounce},
+		{name: "positive custom kept", input: 15 * time.Millisecond, want: 15 * time.Millisecond},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(t, tt.want, effectiveDebounce(tt.input))
+		})
+	}
 }
 
 func TestFileProvider_ConcurrentLoadAndRead(t *testing.T) {
@@ -726,28 +1316,26 @@ func TestFileProvider_ConcurrentLoadAndRead(t *testing.T) {
 	p.AddPath(dir)
 	require.NoError(t, p.Load())
 
+	const iterations = 200
 	stopCh := make(chan struct{})
-	var wg sync.WaitGroup
+	var readersWg sync.WaitGroup
+	var writersWg sync.WaitGroup
 
-	wg.Add(1)
+	writersWg.Add(1)
 	go func() {
-		defer wg.Done()
+		defer writersWg.Done()
 		contents := []string{"a: 2\n", "a: [broken\n", "a: 3\nold: y\n"}
-		for i := 0; ; i++ {
-			select {
-			case <-stopCh:
-				return
-			default:
-				_ = p.LoadContent(contents[i%len(contents)])
-				_ = p.Load()
-			}
+		for i := 0; i < iterations; i++ {
+			_ = p.LoadContent(contents[i%len(contents)])
+			_ = p.Load()
 		}
+		close(stopCh)
 	}()
 
 	for i := 0; i < 4; i++ {
-		wg.Add(1)
+		readersWg.Add(1)
 		go func() {
-			defer wg.Done()
+			defer readersWg.Done()
 			for {
 				select {
 				case <-stopCh:
@@ -761,9 +1349,6 @@ func TestFileProvider_ConcurrentLoadAndRead(t *testing.T) {
 		}()
 	}
 
-	timer := time.NewTimer(150 * time.Millisecond)
-	defer timer.Stop()
-	<-timer.C
-	close(stopCh)
-	wg.Wait()
+	writersWg.Wait()
+	readersWg.Wait()
 }

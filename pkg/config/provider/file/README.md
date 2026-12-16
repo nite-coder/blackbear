@@ -19,8 +19,10 @@
 
 ## 目錄監看與生命週期
 
-- `Watch(ctx, WatchOptions)` 監看設定檔所在目錄並以檔名過濾（同時支援原地寫入、寫暫存檔後原子 `rename`、編輯器備份 `rename`，以及 `..data` symlink 切換），每次重讀重新解析路徑。
+- `Watch(ctx, WatchOptions)` 不接受 `nil` `ctx`（傳入 `nil` 會回傳錯誤）。開始監看時會固定使用當下解析到的設定檔路徑（多個 `AddPath` 時不再於候選目錄間換檔），監看該路徑所在目錄並以檔名過濾（同時支援原地寫入、寫暫存檔後原子 `rename`、編輯器備份 `rename`，以及 `..data` symlink 切換），每次重讀依作業系統解析該路徑（含 symlink）。
+- 設定檔本身被刪除或 `rename` 移走時，去抖動後讀檔失敗會回報錯誤並保留原有設定，同時繼續監看該目錄；檔案恢復後會重新載入並送出變更事件。
+- 若被監看的目錄本身被刪除或底層 watcher 回報錯誤，會回報一次錯誤後結束本次監看（關閉 watcher 與 `NotifyChange()` channel），行程不結束；要重新監看須建立新的 `FileProvider`。
 - `WatchOptions.Debounce` 為最後一次相符事件後的尾端去抖動等待時間，非正數時預設為 `DefaultWatchDebounce`（2 秒）。
 - 建立或加入監看失敗直接回傳 `error`；監看過程中的錯誤交由 `WatchOptions.Logger`（`*slog.Logger`）與 `WatchOptions.OnError` 回報，不使用標準 `log.Fatal` 或 `log.Println`。
-- 取消 `ctx` 或呼叫 `Watch` 回傳的 `stop()` 會停止監看、關閉 `NotifyChange()` channel，並等候背景 goroutine 完全結束後 `stop()` 才返回。單一 `FileProvider` 實例僅支援一次 `Watch` 生命週期，停止後再次呼叫 `Watch` 會回傳錯誤。
+- 取消 `ctx` 或呼叫 `Watch` 回傳的 `stop()` 會停止監看、關閉 `NotifyChange()` channel，並等候背景 goroutine 完全結束後 `stop()` 才返回（若於 `OnError` 回呼內呼叫該次監看的 `stop()`，只取消不等待自己，立即返回；外部呼叫會等候進行中的 `OnError` 完成後返回，且返回後不再開始新的回呼）。單一 `FileProvider` 實例僅支援一次 `Watch` 生命週期，執行中或停止後再次呼叫 `Watch` 會分別回傳錯誤。
 - `WatchConfig()` 保留相容性，內部以 `context.Background()` 呼叫 `Watch`。

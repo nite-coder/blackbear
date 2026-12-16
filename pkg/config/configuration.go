@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -23,7 +25,6 @@ var (
 type ChangedEvent func() error
 
 type providerEntry struct {
-	provider   Provider
 	cancel     context.CancelFunc
 	wg         sync.WaitGroup
 	inCallback atomic.Bool
@@ -34,15 +35,33 @@ func (e *providerEntry) stop() {
 	e.stopOnce.Do(func() {
 		e.cancel()
 	})
-	if !e.inCallback.Load() {
-		e.wg.Wait()
+	if e.inCallback.Load() && hasCallFrame(".(*providerEntry).invokeCallback") {
+		return
 	}
+	e.wg.Wait()
 }
 
+//go:noinline
 func (e *providerEntry) invokeCallback(fn ChangedEvent) {
 	e.inCallback.Store(true)
 	defer e.inCallback.Store(false)
 	_ = fn()
+}
+
+func hasCallFrame(funcSuffix string) bool {
+	var pcs [64]uintptr
+	n := runtime.Callers(2, pcs[:])
+	frames := runtime.CallersFrames(pcs[:n])
+	for {
+		frame, more := frames.Next()
+		if strings.HasSuffix(frame.Function, funcSuffix) {
+			return true
+		}
+		if !more {
+			break
+		}
+	}
+	return false
 }
 
 func (e *providerEntry) forward(ctx context.Context, ch <-chan bool) {
@@ -95,15 +114,15 @@ func AddProvider(provider Provider) {
 
 // AddProviderWithContext registers a provider and forwards its NotifyChange events until ctx is
 // canceled, the provider channel closes, or the returned stop function is called.
+// Passing a nil ctx panics.
 func AddProviderWithContext(ctx context.Context, provider Provider) func() {
 	if ctx == nil {
-		ctx = context.Background()
+		panic("config: nil context")
 	}
 
 	stopCtx, cancel := context.WithCancel(ctx)
 	entry := &providerEntry{
-		provider: provider,
-		cancel:   cancel,
+		cancel: cancel,
 	}
 
 	cfg.rwMutex.Lock()

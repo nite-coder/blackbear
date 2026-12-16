@@ -10,8 +10,10 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/fsnotify/fsnotify"
@@ -50,22 +52,21 @@ type WatchOptions struct {
 }
 
 type FileProvider struct {
-	rwMutex           sync.RWMutex
-	loadMu            sync.Mutex
-	watchMu           sync.Mutex
-	eventMu           sync.Mutex
-	content           []byte
-	contentHash       string
-	configPath        string
-	configName        string
-	configType        ConfigType
-	paths             []string
-	cache             map[string]interface{}
-	lastFileUpdatedAt time.Time
-	eventChan         chan bool
-	eventClosed       bool
-	watchState        watchState
-	watchStop         func()
+	rwMutex     sync.RWMutex
+	loadMu      sync.Mutex
+	watchMu     sync.Mutex
+	eventMu     sync.Mutex
+	content     []byte
+	contentHash string
+	configPath  string
+	configName  string
+	configType  ConfigType
+	paths       []string
+	cache       map[string]interface{}
+	eventChan   chan bool
+	eventClosed bool
+	watchState  watchState
+	inOnError   atomic.Bool
 }
 
 func New() *FileProvider {
@@ -138,9 +139,16 @@ func (p *FileProvider) load() (bool, error) {
 	p.loadMu.Lock()
 	defer p.loadMu.Unlock()
 
-	configPath, err := p.getConfigPath()
-	if err != nil {
-		return false, err
+	p.rwMutex.RLock()
+	configPath := p.configPath
+	p.rwMutex.RUnlock()
+
+	if len(configPath) == 0 {
+		var err error
+		configPath, err = p.getConfigPath()
+		if err != nil {
+			return false, err
+		}
 	}
 
 	rawContent, err := os.ReadFile(filepath.Clean(configPath))
@@ -165,11 +173,9 @@ func (p *FileProvider) load() (bool, error) {
 	}
 
 	p.rwMutex.Lock()
-	p.configPath = configPath
 	p.content = rawContent
 	p.contentHash = newHash
 	p.cache = newCache
-	p.lastFileUpdatedAt = time.Time{}
 	p.rwMutex.Unlock()
 
 	return true, nil
@@ -195,7 +201,6 @@ func (p *FileProvider) LoadContent(content string) error {
 	p.content = rawContent
 	p.contentHash = hashBytes(rawContent)
 	p.cache = newCache
-	p.lastFileUpdatedAt = time.Time{}
 	p.rwMutex.Unlock()
 
 	return nil
@@ -355,11 +360,12 @@ func (p *FileProvider) Get(key string) (interface{}, error) {
 }
 
 // Watch watches the directory of the resolved config file and reloads it on matching changes
-// until ctx is canceled or the returned stop function is called. Calling stop waits for the
-// watcher goroutine to exit before returning.
+// until ctx is canceled, the watched directory is removed, the watcher errors, or the returned
+// stop function is called. Passing a nil ctx returns an error. Calling stop waits for the watcher
+// goroutine to exit before returning, unless invoked from within OnError itself.
 func (p *FileProvider) Watch(ctx context.Context, opts WatchOptions) (func(), error) {
 	if ctx == nil {
-		ctx = context.Background()
+		return nil, errors.New("config: nil context")
 	}
 
 	configPath, err := p.getConfigPath()
@@ -370,8 +376,12 @@ func (p *FileProvider) Watch(ctx context.Context, opts WatchOptions) (func(), er
 	p.watchMu.Lock()
 	defer p.watchMu.Unlock()
 
-	if p.watchState != watchIdle {
-		return nil, errors.New("config: file watcher already started")
+	switch p.watchState {
+	case watchRunning:
+		return nil, errors.New("config: file watcher already running")
+	case watchStopped:
+		return nil, errors.New("config: file watcher already stopped")
+	case watchIdle:
 	}
 
 	watcher, err := fsnotify.NewWatcher()
@@ -385,10 +395,11 @@ func (p *FileProvider) Watch(ctx context.Context, opts WatchOptions) (func(), er
 		return nil, err
 	}
 
-	debounce := opts.Debounce
-	if debounce <= 0 {
-		debounce = DefaultWatchDebounce
-	}
+	p.rwMutex.Lock()
+	p.configPath = configPath
+	p.rwMutex.Unlock()
+
+	debounce := effectiveDebounce(opts.Debounce)
 
 	watchCtx, cancel := context.WithCancel(ctx)
 	var wg sync.WaitGroup
@@ -400,11 +411,13 @@ func (p *FileProvider) Watch(ctx context.Context, opts WatchOptions) (func(), er
 		stopOnce.Do(func() {
 			cancel()
 		})
+		if p.inOnError.Load() && hasCallFrame(".(*FileProvider).invokeOnError") {
+			return
+		}
 		wg.Wait()
 	}
-	p.watchStop = stop
 
-	go p.watchLoop(watchCtx, &wg, watcher, filepath.Base(configPath), debounce, opts)
+	go p.watchLoop(watchCtx, &wg, watcher, watchDir, filepath.Base(configPath), debounce, opts)
 
 	return stop, nil
 }
@@ -415,19 +428,34 @@ func (p *FileProvider) WatchConfig() error {
 	return err
 }
 
-func (p *FileProvider) stop() {
-	p.watchMu.Lock()
-	fn := p.watchStop
-	p.watchMu.Unlock()
-	if fn != nil {
-		fn()
+func effectiveDebounce(d time.Duration) time.Duration {
+	if d <= 0 {
+		return DefaultWatchDebounce
 	}
+	return d
+}
+
+func hasCallFrame(funcSuffix string) bool {
+	var pcs [64]uintptr
+	n := runtime.Callers(2, pcs[:])
+	frames := runtime.CallersFrames(pcs[:n])
+	for {
+		frame, more := frames.Next()
+		if strings.HasSuffix(frame.Function, funcSuffix) {
+			return true
+		}
+		if !more {
+			break
+		}
+	}
+	return false
 }
 
 func (p *FileProvider) watchLoop(
 	ctx context.Context,
 	wg *sync.WaitGroup,
 	watcher *fsnotify.Watcher,
+	watchDir string,
 	targetName string,
 	debounce time.Duration,
 	opts WatchOptions,
@@ -457,6 +485,12 @@ func (p *FileProvider) watchLoop(
 			if !ok {
 				return
 			}
+			if isWatchedDirRemoved(event, watchDir) {
+				if ctx.Err() == nil {
+					p.reportWatchError(opts, fmt.Errorf("config: watch directory removed: %s", watchDir))
+				}
+				return
+			}
 			if !isWatchedEvent(event, targetName) {
 				continue
 			}
@@ -471,12 +505,17 @@ func (p *FileProvider) watchLoop(
 			if !ok {
 				return
 			}
-			reportWatchError(opts, err)
+			if ctx.Err() == nil {
+				p.reportWatchError(opts, err)
+			}
+			return
 		case <-timerC:
 			timerC = nil
 			changed, err := p.load()
 			if err != nil {
-				reportWatchError(opts, err)
+				if ctx.Err() == nil {
+					p.reportWatchError(opts, err)
+				}
 				continue
 			}
 			if changed {
@@ -495,20 +534,34 @@ func stopAndDrainTimer(timer *time.Timer) {
 	}
 }
 
+func isWatchedDirRemoved(event fsnotify.Event, watchDir string) bool {
+	if !event.Has(fsnotify.Remove) && !event.Has(fsnotify.Rename) {
+		return false
+	}
+	return filepath.Clean(event.Name) == watchDir
+}
+
 func isWatchedEvent(event fsnotify.Event, targetName string) bool {
-	if !event.Has(fsnotify.Write) && !event.Has(fsnotify.Create) && !event.Has(fsnotify.Rename) {
+	if !event.Has(fsnotify.Write) && !event.Has(fsnotify.Create) && !event.Has(fsnotify.Rename) && !event.Has(fsnotify.Remove) {
 		return false
 	}
 	base := filepath.Base(event.Name)
 	return base == targetName || base == "..data"
 }
 
-func reportWatchError(opts WatchOptions, err error) {
+//go:noinline
+func (p *FileProvider) invokeOnError(fn func(error), err error) {
+	p.inOnError.Store(true)
+	defer p.inOnError.Store(false)
+	fn(err)
+}
+
+func (p *FileProvider) reportWatchError(opts WatchOptions, err error) {
 	if opts.Logger != nil {
 		opts.Logger.Error("config watch error", "error", err)
 	}
 	if opts.OnError != nil {
-		opts.OnError(err)
+		p.invokeOnError(opts.OnError, err)
 	}
 }
 
