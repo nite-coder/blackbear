@@ -3379,7 +3379,7 @@ func TestWatch_ErrorClassification(t *testing.T) {
 		fatal          bool
 		wantUnderlying error
 		wantSubstr     string
-		setup   func(t *testing.T) (*FileProvider, *injectableWatcher, func())
+		setup          func(t *testing.T) (*FileProvider, *injectableWatcher, func())
 	}{
 		{
 			name:       "fatal link directory removed wraps ErrWatchEnded",
