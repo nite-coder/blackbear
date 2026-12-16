@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"time"
@@ -137,14 +138,16 @@ func (p *FileProvider) Content() string {
 //
 // If the loaded content is empty (or contains only whitespace/comments so the YAML decoder
 // returns io.EOF), DecodeStrict leaves target unchanged and returns nil. It returns ErrNotLoaded
-// if no content has been successfully loaded yet, and returns an error if target is nil. Any
-// other YAML decode error (including line numbers and type details) is returned as-is.
+// if no content has been successfully loaded yet, and returns an error if target is not a
+// non-nil pointer. Any other YAML decode error (including line numbers and type details) is
+// returned as-is.
 func (p *FileProvider) DecodeStrict(target any) error {
 	if p == nil {
 		return ErrNotLoaded
 	}
-	if target == nil {
-		return errors.New("config: nil decode target")
+	rv := reflect.ValueOf(target)
+	if rv.Kind() != reflect.Pointer || rv.IsNil() {
+		return errors.New("config: decode target must be a non-nil pointer")
 	}
 
 	p.rwMutex.RLock()

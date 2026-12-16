@@ -21,7 +21,7 @@
 
 - `DecodeStrict(target any) error` 以 `go.yaml.in/yaml/v4` `Decoder`（`KnownFields(true)`）將最近一次成功載入的原始內容嚴格解碼至 `target`，保留 `yaml` tag、`,inline`、自訂 `UnmarshalYAML`、型別嚴格性與含行號的錯誤訊息；內容為 JSON 時亦使用同一 YAML 解碼器（YAML 為 JSON 的超集）。
 - 支援以 `*yaml.Node` 為目標取得節點樹，供呼叫端檢查文件是否為 mapping 及檔案明寫的鍵。
-- 尚未有任何成功載入紀錄（包含首次 `Load()`/`LoadContent()` 失敗）時呼叫會回傳 `file.ErrNotLoaded`；傳入 `nil` 目標會回傳錯誤，皆不 panic。內容為空或僅含空白／註解（YAML 解碼器回傳 `io.EOF`）時不報錯且保留 `target` 原值不動。
+- 尚未有任何成功載入紀錄（包含首次 `Load()`/`LoadContent()` 失敗）時呼叫會回傳 `file.ErrNotLoaded`；`target` 不是非 `nil` 指標（包含 untyped `nil`、typed `nil` 指標與非指標值）時回傳錯誤，皆不 panic。內容為空或僅含空白／註解（YAML 解碼器回傳 `io.EOF`）時不報錯且保留 `target` 原值不動。
 - 讀取內容時以 `rwMutex` 讀鎖取得最近一次成功內容的複本後立即放鎖再解碼（`UnmarshalYAML` 不在鎖內執行），可與 `Watch` 並行並讀取重讀後的新內容，且不影響 `Get()`、`Content()` 與 `config.Scan`／`ScanStrict` 的既有行為。
 
 ## 目錄監看與生命週期

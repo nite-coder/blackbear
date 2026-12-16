@@ -3213,25 +3213,68 @@ func TestFileProvider_DecodeStrict_EmptyAndNotLoaded(t *testing.T) {
 		assert.Equal(t, strictDecodeConfig{Name: "default", Port: 8080}, got)
 	})
 
-	t.Run("nil target on non-empty content returns error without panic", func(t *testing.T) {
-		t.Parallel()
+	invalidTargets := []struct {
+		name    string
+		content string
+		target  func() any
+	}{
+		{
+			name:    "untyped nil target on non-empty content",
+			content: "port: 8080\n",
+			target:  func() any { return nil },
+		},
+		{
+			name:    "untyped nil target on empty content",
+			content: "",
+			target:  func() any { return nil },
+		},
+		{
+			name:    "typed nil pointer target on non-empty content",
+			content: "port: 8080\n",
+			target: func() any {
+				var cfg *strictDecodeConfig
+				return cfg
+			},
+		},
+		{
+			name:    "typed nil yaml.Node pointer target on non-empty content",
+			content: "port: 8080\n",
+			target: func() any {
+				var doc *yaml.Node
+				return doc
+			},
+		},
+		{
+			name:    "typed nil pointer target on empty content",
+			content: "",
+			target: func() any {
+				var cfg *strictDecodeConfig
+				return cfg
+			},
+		},
+		{
+			name:    "non-pointer struct target on non-empty content",
+			content: "port: 8080\n",
+			target:  func() any { return strictDecodeConfig{} },
+		},
+		{
+			name:    "non-pointer struct target on empty content",
+			content: "",
+			target:  func() any { return strictDecodeConfig{} },
+		},
+	}
 
-		p := New()
-		require.NoError(t, p.LoadContent("port: 8080\n"))
+	for _, tt := range invalidTargets {
+		t.Run(tt.name+" returns error without panic", func(t *testing.T) {
+			t.Parallel()
 
-		err := p.DecodeStrict(nil)
-		require.ErrorContains(t, err, "nil")
-	})
+			p := New()
+			require.NoError(t, p.LoadContent(tt.content))
 
-	t.Run("nil target on empty content returns error without panic", func(t *testing.T) {
-		t.Parallel()
-
-		p := New()
-		require.NoError(t, p.LoadContent(""))
-
-		err := p.DecodeStrict(nil)
-		require.ErrorContains(t, err, "nil")
-	})
+			err := p.DecodeStrict(tt.target())
+			require.ErrorContains(t, err, "non-nil pointer")
+		})
+	}
 
 	t.Run("nil receiver returns ErrNotLoaded without panic", func(t *testing.T) {
 		t.Parallel()
