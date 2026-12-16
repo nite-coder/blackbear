@@ -1968,20 +1968,22 @@ func TestWatch_SymlinkBrokenTemporarilyReportsOnceAndRecovers(t *testing.T) {
 }
 
 type injectableWatcher struct {
-	inner         *fsnotify.Watcher
-	eventsCh      chan fsnotify.Event
-	errorsCh      chan error
-	injectedErrCh chan error
-	dropEvents    atomic.Bool
-	droppedCount  atomic.Int64
-	dropNotify    chan struct{}
-	barrierBase   string
-	addMu         sync.Mutex
-	failAddDir    string
-	failAddErr    error
-	closeOnce     sync.Once
-	stopCh        chan struct{}
-	wg            sync.WaitGroup
+	inner          *fsnotify.Watcher
+	eventsCh       chan fsnotify.Event
+	errorsCh       chan error
+	injectedErrCh  chan error
+	closeEventsReq chan struct{}
+	closeErrorsReq chan struct{}
+	dropEvents     atomic.Bool
+	droppedCount   atomic.Int64
+	dropNotify     chan struct{}
+	barrierBase    string
+	addMu          sync.Mutex
+	failAddDir     string
+	failAddErr     error
+	closeOnce      sync.Once
+	stopCh         chan struct{}
+	wg             sync.WaitGroup
 }
 
 func newInjectableWatcher() (*injectableWatcher, error) {
@@ -1990,11 +1992,13 @@ func newInjectableWatcher() (*injectableWatcher, error) {
 		return nil, err
 	}
 	w := &injectableWatcher{
-		inner:         inner,
-		eventsCh:      make(chan fsnotify.Event, 64),
-		errorsCh:      make(chan error, 16),
-		injectedErrCh: make(chan error, 16),
-		stopCh:        make(chan struct{}),
+		inner:          inner,
+		eventsCh:       make(chan fsnotify.Event, 64),
+		errorsCh:       make(chan error, 16),
+		injectedErrCh:  make(chan error, 16),
+		closeEventsReq: make(chan struct{}, 1),
+		closeErrorsReq: make(chan struct{}, 1),
+		stopCh:         make(chan struct{}),
 	}
 	w.wg.Add(1)
 	go w.forward()
@@ -2003,14 +2007,39 @@ func newInjectableWatcher() (*injectableWatcher, error) {
 
 func (w *injectableWatcher) forward() {
 	defer w.wg.Done()
-	defer close(w.eventsCh)
-	defer close(w.errorsCh)
+	eventsClosed := false
+	errorsClosed := false
+	defer func() {
+		if !eventsClosed {
+			close(w.eventsCh)
+		}
+		if !errorsClosed {
+			close(w.errorsCh)
+		}
+	}()
+
+	innerEvents := w.inner.Events
+	innerErrors := w.inner.Errors
+	injectedErrCh := w.injectedErrCh
 
 	for {
 		select {
 		case <-w.stopCh:
 			return
-		case ev, ok := <-w.inner.Events:
+		case <-w.closeEventsReq:
+			if !eventsClosed {
+				close(w.eventsCh)
+				eventsClosed = true
+				innerEvents = nil
+			}
+		case <-w.closeErrorsReq:
+			if !errorsClosed {
+				close(w.errorsCh)
+				errorsClosed = true
+				innerErrors = nil
+				injectedErrCh = nil
+			}
+		case ev, ok := <-innerEvents:
 			if !ok {
 				return
 			}
@@ -2029,7 +2058,7 @@ func (w *injectableWatcher) forward() {
 			case <-w.stopCh:
 				return
 			}
-		case err, ok := <-w.inner.Errors:
+		case err, ok := <-innerErrors:
 			if !ok {
 				return
 			}
@@ -2038,13 +2067,27 @@ func (w *injectableWatcher) forward() {
 			case <-w.stopCh:
 				return
 			}
-		case err := <-w.injectedErrCh:
+		case err := <-injectedErrCh:
 			select {
 			case w.errorsCh <- err:
 			case <-w.stopCh:
 				return
 			}
 		}
+	}
+}
+
+func (w *injectableWatcher) closeEvents() {
+	select {
+	case w.closeEventsReq <- struct{}{}:
+	case <-w.stopCh:
+	}
+}
+
+func (w *injectableWatcher) closeErrors() {
+	select {
+	case w.closeErrorsReq <- struct{}{}:
+	case <-w.stopCh:
 	}
 }
 
@@ -2861,6 +2904,848 @@ func TestWatch_RemovedTargetDirSameNameInLinkDirIgnored(t *testing.T) {
 		assert.Equal(t, 2, val)
 		assert.Equal(t, int64(1), count.Load())
 		assert.Equal(t, errCountAfterRemove, errCount.Load())
+	})
+}
+
+func TestWatch_WatchErr(t *testing.T) {
+	t.Parallel()
+
+	t.Run("nil before watch starts and on failed start", func(t *testing.T) {
+		t.Parallel()
+
+		var nilProvider *FileProvider
+		require.NoError(t, nilProvider.WatchErr())
+
+		p := New()
+		require.NoError(t, p.WatchErr())
+
+		_, err := p.Watch(nil, WatchOptions{}) //nolint:staticcheck // intentionally testing nil context handling
+		require.Error(t, err)
+		require.NoError(t, p.WatchErr())
+
+		missingDir := filepath.Join(t.TempDir(), "missing")
+		p.AddPath(missingDir)
+		_, err = p.Watch(context.Background(), WatchOptions{})
+		require.Error(t, err)
+		require.NoError(t, p.WatchErr())
+	})
+
+	t.Run("nil before Done closes including inside OnError and under concurrent reads", func(t *testing.T) {
+		t.Parallel()
+
+		subDir := filepath.Join(t.TempDir(), "cfg")
+		require.NoError(t, os.MkdirAll(subDir, 0o750))
+		require.NoError(t, os.WriteFile(filepath.Join(subDir, "app.yml"), []byte("a: 1\n"), 0o600))
+
+		iw, err := newInjectableWatcher()
+		require.NoError(t, err)
+
+		p := New()
+		p.AddPath(subDir)
+		p.newWatcher = func() (dirWatcher, error) {
+			return iw, nil
+		}
+		require.NoError(t, p.Load())
+
+		inOnError := make(chan struct{})
+		releaseOnError := make(chan struct{})
+		var releaseOnce sync.Once
+		release := func() {
+			releaseOnce.Do(func() {
+				close(releaseOnError)
+			})
+		}
+		t.Cleanup(release)
+
+		var errInCallback error
+		var callbackDone atomic.Bool
+		sentinel := errors.New("watcher failure")
+
+		stop, err := p.Watch(context.Background(), WatchOptions{
+			Debounce: 10 * time.Millisecond,
+			OnError: func(error) {
+				errInCallback = p.WatchErr()
+				callbackDone.Store(true)
+				close(inOnError)
+				<-releaseOnError
+			},
+		})
+		require.NoError(t, err)
+		t.Cleanup(func() {
+			stop()
+			release()
+			waitDone(t, p.Done())
+		})
+
+		require.NoError(t, p.WatchErr())
+
+		readerDone := make(chan struct{})
+		go func() {
+			defer close(readerDone)
+			for {
+				_ = p.WatchErr()
+				select {
+				case <-p.Done():
+					return
+				default:
+				}
+			}
+		}()
+
+		iw.injectError(sentinel)
+		select {
+		case <-inOnError:
+		case <-time.After(3 * time.Second):
+			release()
+			t.Fatal("timed out waiting for OnError")
+		}
+
+		require.True(t, callbackDone.Load())
+		require.NoError(t, errInCallback)
+		require.NoError(t, p.WatchErr())
+
+		select {
+		case <-p.Done():
+			release()
+			t.Fatal("Done closed before OnError returned")
+		default:
+		}
+
+		release()
+		waitDone(t, p.Done())
+		waitDone(t, readerDone)
+
+		finalErr := p.WatchErr()
+		require.ErrorIs(t, finalErr, ErrWatchEnded)
+		require.ErrorIs(t, finalErr, sentinel)
+	})
+
+	t.Run("link directory removed returns wrapped error after Done", func(t *testing.T) {
+		t.Parallel()
+
+		subDir := filepath.Join(t.TempDir(), "watched")
+		require.NoError(t, os.MkdirAll(subDir, 0o750))
+		require.NoError(t, os.WriteFile(filepath.Join(subDir, "app.yml"), []byte("a: 1\n"), 0o600))
+
+		p := New()
+		p.AddPath(subDir)
+		require.NoError(t, p.Load())
+
+		errCh := make(chan error, 4)
+		stop, err := p.Watch(context.Background(), WatchOptions{
+			Debounce: 10 * time.Millisecond,
+			OnError: func(watchErr error) {
+				errCh <- watchErr
+			},
+		})
+		require.NoError(t, err)
+		t.Cleanup(func() {
+			stop()
+			waitDone(t, p.Done())
+		})
+
+		require.NoError(t, os.RemoveAll(subDir))
+		waitDone(t, p.Done())
+
+		var onErr error
+		select {
+		case onErr = <-errCh:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for OnError")
+		}
+
+		watchErr := p.WatchErr()
+		require.Error(t, watchErr)
+		require.ErrorIs(t, watchErr, ErrWatchEnded)
+		assert.Equal(t, fmt.Sprintf("config: watch ended: watch directory removed: %s", subDir), watchErr.Error())
+		assert.Equal(t, onErr, watchErr)
+	})
+
+	t.Run("stop called inside fatal OnError retains WatchErr", func(t *testing.T) {
+		t.Parallel()
+
+		subDir := filepath.Join(t.TempDir(), "watched")
+		require.NoError(t, os.MkdirAll(subDir, 0o750))
+		require.NoError(t, os.WriteFile(filepath.Join(subDir, "app.yml"), []byte("a: 1\n"), 0o600))
+
+		p := New()
+		p.AddPath(subDir)
+		require.NoError(t, p.Load())
+
+		var stopMu sync.Mutex
+		var stopFn func()
+		errCh := make(chan error, 4)
+
+		stop, err := p.Watch(context.Background(), WatchOptions{
+			Debounce: 10 * time.Millisecond,
+			OnError: func(watchErr error) {
+				stopMu.Lock()
+				fn := stopFn
+				stopMu.Unlock()
+				if fn != nil {
+					fn()
+				}
+				errCh <- watchErr
+			},
+		})
+		require.NoError(t, err)
+		stopMu.Lock()
+		stopFn = stop
+		stopMu.Unlock()
+		t.Cleanup(func() {
+			stop()
+			waitDone(t, p.Done())
+		})
+
+		require.NoError(t, os.RemoveAll(subDir))
+		waitDone(t, p.Done())
+
+		var onErr error
+		select {
+		case onErr = <-errCh:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for OnError")
+		}
+
+		watchErr := p.WatchErr()
+		require.ErrorIs(t, watchErr, ErrWatchEnded)
+		assert.Equal(t, onErr, watchErr)
+	})
+
+	t.Run("non-overflow watcher error returns wrapped underlying error after Done", func(t *testing.T) {
+		t.Parallel()
+
+		dir := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "app.yml"), []byte("a: 1\n"), 0o600))
+
+		iw, err := newInjectableWatcher()
+		require.NoError(t, err)
+
+		p := New()
+		p.AddPath(dir)
+		p.newWatcher = func() (dirWatcher, error) {
+			return iw, nil
+		}
+		require.NoError(t, p.Load())
+
+		errCh := make(chan error, 4)
+		stop, err := p.Watch(context.Background(), WatchOptions{
+			Debounce: 10 * time.Millisecond,
+			OnError: func(watchErr error) {
+				errCh <- watchErr
+			},
+		})
+		require.NoError(t, err)
+		t.Cleanup(func() {
+			stop()
+			waitDone(t, p.Done())
+		})
+
+		sentinel := errors.New("boom")
+		iw.injectError(sentinel)
+		waitDone(t, p.Done())
+
+		var onErr error
+		select {
+		case onErr = <-errCh:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for OnError")
+		}
+
+		watchErr := p.WatchErr()
+		require.Error(t, watchErr)
+		require.ErrorIs(t, watchErr, ErrWatchEnded)
+		require.ErrorIs(t, watchErr, sentinel)
+		assert.Equal(t, onErr, watchErr)
+	})
+
+	t.Run("unexpected events channel close returns watcher closed error after Done", func(t *testing.T) {
+		t.Parallel()
+
+		dir := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "app.yml"), []byte("a: 1\n"), 0o600))
+
+		iw, err := newInjectableWatcher()
+		require.NoError(t, err)
+
+		p := New()
+		p.AddPath(dir)
+		p.newWatcher = func() (dirWatcher, error) {
+			return iw, nil
+		}
+		require.NoError(t, p.Load())
+
+		errCh := make(chan error, 4)
+		stop, err := p.Watch(context.Background(), WatchOptions{
+			Debounce: 10 * time.Millisecond,
+			OnError: func(watchErr error) {
+				errCh <- watchErr
+			},
+		})
+		require.NoError(t, err)
+		t.Cleanup(func() {
+			stop()
+			waitDone(t, p.Done())
+		})
+
+		iw.closeEvents()
+		waitDone(t, p.Done())
+
+		var onErr error
+		select {
+		case onErr = <-errCh:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for OnError")
+		}
+
+		watchErr := p.WatchErr()
+		require.Error(t, watchErr)
+		require.ErrorIs(t, watchErr, ErrWatchEnded)
+		assert.Contains(t, watchErr.Error(), "watcher closed")
+		assert.Equal(t, onErr, watchErr)
+	})
+
+	t.Run("unexpected errors channel close returns watcher closed error after Done", func(t *testing.T) {
+		t.Parallel()
+
+		dir := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "app.yml"), []byte("a: 1\n"), 0o600))
+
+		iw, err := newInjectableWatcher()
+		require.NoError(t, err)
+
+		p := New()
+		p.AddPath(dir)
+		p.newWatcher = func() (dirWatcher, error) {
+			return iw, nil
+		}
+		require.NoError(t, p.Load())
+
+		errCh := make(chan error, 4)
+		stop, err := p.Watch(context.Background(), WatchOptions{
+			Debounce: 10 * time.Millisecond,
+			OnError: func(watchErr error) {
+				errCh <- watchErr
+			},
+		})
+		require.NoError(t, err)
+		t.Cleanup(func() {
+			stop()
+			waitDone(t, p.Done())
+		})
+
+		iw.closeErrors()
+		waitDone(t, p.Done())
+
+		var onErr error
+		select {
+		case onErr = <-errCh:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for OnError")
+		}
+
+		watchErr := p.WatchErr()
+		require.Error(t, watchErr)
+		require.ErrorIs(t, watchErr, ErrWatchEnded)
+		assert.Contains(t, watchErr.Error(), "watcher closed")
+		assert.Equal(t, onErr, watchErr)
+	})
+
+	t.Run("caller stop returns nil after Done", func(t *testing.T) {
+		t.Parallel()
+
+		dir := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "app.yml"), []byte("a: 1\n"), 0o600))
+
+		p := New()
+		p.AddPath(dir)
+		require.NoError(t, p.Load())
+
+		var errCount atomic.Int64
+		stop, err := p.Watch(context.Background(), WatchOptions{
+			Debounce: 10 * time.Millisecond,
+			OnError: func(error) {
+				errCount.Add(1)
+			},
+		})
+		require.NoError(t, err)
+
+		stop()
+		waitDone(t, p.Done())
+		require.NoError(t, p.WatchErr())
+		assert.Equal(t, int64(0), errCount.Load())
+	})
+
+	t.Run("parent context cancel returns nil after Done", func(t *testing.T) {
+		t.Parallel()
+
+		dir := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "app.yml"), []byte("a: 1\n"), 0o600))
+
+		p := New()
+		p.AddPath(dir)
+		require.NoError(t, p.Load())
+
+		ctx, cancel := context.WithCancel(context.Background())
+		var errCount atomic.Int64
+		stop, err := p.Watch(ctx, WatchOptions{
+			Debounce: 10 * time.Millisecond,
+			OnError: func(error) {
+				errCount.Add(1)
+			},
+		})
+		require.NoError(t, err)
+		t.Cleanup(func() {
+			stop()
+			waitDone(t, p.Done())
+		})
+
+		cancel()
+		waitDone(t, p.Done())
+		require.NoError(t, p.WatchErr())
+		assert.Equal(t, int64(0), errCount.Load())
+	})
+
+	t.Run("stop during blocked OnError suppresses trailing fatal error", func(t *testing.T) {
+		t.Parallel()
+		is := assert.New(t)
+		req := require.New(t)
+
+		for range 20 {
+			dir := t.TempDir()
+			req.NoError(os.WriteFile(filepath.Join(dir, "app.yml"), []byte("a: 1\n"), 0o600))
+
+			iw, err := newInjectableWatcher()
+			req.NoError(err)
+
+			p := New()
+			p.AddPath(dir)
+			p.newWatcher = func() (dirWatcher, error) {
+				return iw, nil
+			}
+			req.NoError(p.Load())
+
+			enteredOnError := make(chan struct{})
+			allowFinish := make(chan struct{})
+			var releaseOnce sync.Once
+			release := func() {
+				releaseOnce.Do(func() {
+					close(allowFinish)
+				})
+			}
+
+			var errCalls atomic.Int64
+			stop, err := p.Watch(context.Background(), WatchOptions{
+				Debounce: 10 * time.Millisecond,
+				OnError: func(error) {
+					if errCalls.Add(1) == 1 {
+						close(enteredOnError)
+						<-allowFinish
+					}
+				},
+			})
+			req.NoError(err)
+
+			iw.injectError(fsnotify.ErrEventOverflow)
+
+			select {
+			case <-enteredOnError:
+			case <-time.After(3 * time.Second):
+				release()
+				stop()
+				waitDone(t, p.Done())
+				t.Fatal("timed out waiting for OnError")
+			}
+
+			stop()
+			iw.injectError(errors.New("late fatal error"))
+			release()
+			waitDone(t, p.Done())
+
+			is.Equal(int64(1), errCalls.Load())
+			req.NoError(p.WatchErr())
+		}
+	})
+}
+
+func TestWatch_ErrorClassification(t *testing.T) {
+	t.Parallel()
+
+	sentinel := errors.New("underlying watcher error")
+	addFailErr := errors.New("target dir add failed")
+
+	tests := []struct {
+		name           string
+		fatal          bool
+		wantUnderlying error
+		wantSubstr     string
+		setup   func(t *testing.T) (*FileProvider, *injectableWatcher, func())
+	}{
+		{
+			name:       "fatal link directory removed wraps ErrWatchEnded",
+			fatal:      true,
+			wantSubstr: "watch directory removed",
+			setup: func(t *testing.T) (*FileProvider, *injectableWatcher, func()) {
+				t.Helper()
+				subDir := filepath.Join(t.TempDir(), "watched")
+				require.NoError(t, os.MkdirAll(subDir, 0o750))
+				require.NoError(t, os.WriteFile(filepath.Join(subDir, "app.yml"), []byte("a: 1\n"), 0o600))
+				p := New()
+				p.AddPath(subDir)
+				require.NoError(t, p.Load())
+				return p, nil, func() {
+					require.NoError(t, os.RemoveAll(subDir))
+				}
+			},
+		},
+		{
+			name:           "fatal non-overflow watcher error wraps ErrWatchEnded and underlying error",
+			fatal:          true,
+			wantUnderlying: sentinel,
+			setup: func(t *testing.T) (*FileProvider, *injectableWatcher, func()) {
+				t.Helper()
+				dir := t.TempDir()
+				require.NoError(t, os.WriteFile(filepath.Join(dir, "app.yml"), []byte("a: 1\n"), 0o600))
+				iw, err := newInjectableWatcher()
+				require.NoError(t, err)
+				p := New()
+				p.AddPath(dir)
+				p.newWatcher = func() (dirWatcher, error) { return iw, nil }
+				require.NoError(t, p.Load())
+				return p, iw, func() {
+					iw.injectError(sentinel)
+				}
+			},
+		},
+		{
+			name:       "fatal unexpected watcher close wraps ErrWatchEnded",
+			fatal:      true,
+			wantSubstr: "watcher closed",
+			setup: func(t *testing.T) (*FileProvider, *injectableWatcher, func()) {
+				t.Helper()
+				dir := t.TempDir()
+				require.NoError(t, os.WriteFile(filepath.Join(dir, "app.yml"), []byte("a: 1\n"), 0o600))
+				iw, err := newInjectableWatcher()
+				require.NoError(t, err)
+				p := New()
+				p.AddPath(dir)
+				p.newWatcher = func() (dirWatcher, error) { return iw, nil }
+				require.NoError(t, p.Load())
+				return p, iw, func() {
+					iw.closeEvents()
+				}
+			},
+		},
+		{
+			name:  "non-fatal invalid YAML reload does not wrap ErrWatchEnded",
+			fatal: false,
+			setup: func(t *testing.T) (*FileProvider, *injectableWatcher, func()) {
+				t.Helper()
+				dir := t.TempDir()
+				path := filepath.Join(dir, "app.yml")
+				require.NoError(t, os.WriteFile(path, []byte("a: 1\n"), 0o600))
+				p := New()
+				p.AddPath(dir)
+				require.NoError(t, p.Load())
+				return p, nil, func() {
+					require.NoError(t, os.WriteFile(path, []byte("a: [broken\n"), 0o600))
+				}
+			},
+		},
+		{
+			name:  "non-fatal broken symlink resolve does not wrap ErrWatchEnded",
+			fatal: false,
+			setup: func(t *testing.T) (*FileProvider, *injectableWatcher, func()) {
+				t.Helper()
+				root := t.TempDir()
+				linkDir := filepath.Join(root, "link")
+				targetDir := filepath.Join(root, "target")
+				require.NoError(t, os.MkdirAll(linkDir, 0o750))
+				require.NoError(t, os.MkdirAll(targetDir, 0o750))
+				targetFile := filepath.Join(targetDir, "app.yml")
+				require.NoError(t, os.WriteFile(targetFile, []byte("a: 1\n"), 0o600))
+				require.NoError(t, os.Symlink(targetFile, filepath.Join(linkDir, "app.yml")))
+				p := New()
+				p.AddPath(linkDir)
+				require.NoError(t, p.Load())
+				return p, nil, func() {
+					require.NoError(t, os.Remove(targetFile))
+					require.NoError(t, os.Remove(filepath.Join(linkDir, "app.yml")))
+					require.NoError(t, os.Symlink(targetFile, filepath.Join(linkDir, "app.yml")))
+				}
+			},
+		},
+		{
+			name:       "non-fatal separate target directory removed does not wrap ErrWatchEnded",
+			fatal:      false,
+			wantSubstr: "watch target directory removed",
+			setup: func(t *testing.T) (*FileProvider, *injectableWatcher, func()) {
+				t.Helper()
+				root := t.TempDir()
+				linkDir := filepath.Join(root, "link")
+				targetDir := filepath.Join(root, "target")
+				require.NoError(t, os.MkdirAll(linkDir, 0o750))
+				require.NoError(t, os.MkdirAll(targetDir, 0o750))
+				targetFile := filepath.Join(targetDir, "app.yml")
+				require.NoError(t, os.WriteFile(targetFile, []byte("a: 1\n"), 0o600))
+				require.NoError(t, os.Symlink(targetFile, filepath.Join(linkDir, "app.yml")))
+				p := New()
+				p.AddPath(linkDir)
+				require.NoError(t, p.Load())
+				return p, nil, func() {
+					require.NoError(t, os.RemoveAll(targetDir))
+				}
+			},
+		},
+		{
+			name:           "non-fatal event overflow does not wrap ErrWatchEnded",
+			fatal:          false,
+			wantUnderlying: fsnotify.ErrEventOverflow,
+			setup: func(t *testing.T) (*FileProvider, *injectableWatcher, func()) {
+				t.Helper()
+				dir := t.TempDir()
+				require.NoError(t, os.WriteFile(filepath.Join(dir, "app.yml"), []byte("a: 1\n"), 0o600))
+				iw, err := newInjectableWatcher()
+				require.NoError(t, err)
+				p := New()
+				p.AddPath(dir)
+				p.newWatcher = func() (dirWatcher, error) { return iw, nil }
+				require.NoError(t, p.Load())
+				return p, iw, func() {
+					iw.injectError(fsnotify.ErrEventOverflow)
+				}
+			},
+		},
+		{
+			name:           "non-fatal target directory add failure does not wrap ErrWatchEnded",
+			fatal:          false,
+			wantUnderlying: addFailErr,
+			setup: func(t *testing.T) (*FileProvider, *injectableWatcher, func()) {
+				t.Helper()
+				root := t.TempDir()
+				linkDir := filepath.Join(root, "link")
+				v1Dir := filepath.Join(root, "v1")
+				v2Dir := filepath.Join(root, "v2")
+				require.NoError(t, os.MkdirAll(linkDir, 0o750))
+				require.NoError(t, os.MkdirAll(v1Dir, 0o750))
+				require.NoError(t, os.MkdirAll(v2Dir, 0o750))
+				require.NoError(t, os.WriteFile(filepath.Join(v1Dir, "app.yml"), []byte("a: 1\n"), 0o600))
+				v2File := filepath.Join(v2Dir, "app.yml")
+				require.NoError(t, os.WriteFile(v2File, []byte("a: 2\n"), 0o600))
+				linkPath := filepath.Join(linkDir, "app.yml")
+				require.NoError(t, os.Symlink(filepath.Join(v1Dir, "app.yml"), linkPath))
+
+				iw, err := newInjectableWatcher()
+				require.NoError(t, err)
+				iw.setAddError(v2Dir, addFailErr)
+
+				p := New()
+				p.AddPath(linkDir)
+				p.newWatcher = func() (dirWatcher, error) { return iw, nil }
+				require.NoError(t, p.Load())
+				return p, iw, func() {
+					tmpLink := filepath.Join(linkDir, "app.yml.tmp")
+					require.NoError(t, os.Symlink(v2File, tmpLink))
+					require.NoError(t, os.Rename(tmpLink, linkPath))
+				}
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			is := assert.New(t)
+			req := require.New(t)
+
+			p, _, trigger := tc.setup(t)
+
+			errCh := make(chan error, 8)
+			stop, err := p.Watch(context.Background(), WatchOptions{
+				Debounce: 10 * time.Millisecond,
+				OnError: func(watchErr error) {
+					errCh <- watchErr
+				},
+			})
+			req.NoError(err)
+			t.Cleanup(func() {
+				stop()
+				waitDone(t, p.Done())
+			})
+
+			trigger()
+
+			var gotErr error
+			select {
+			case gotErr = <-errCh:
+			case <-time.After(3 * time.Second):
+				t.Fatal("timed out waiting for OnError")
+			}
+
+			if tc.wantUnderlying != nil {
+				req.ErrorIs(gotErr, tc.wantUnderlying)
+			}
+			if tc.wantSubstr != "" {
+				is.Contains(gotErr.Error(), tc.wantSubstr)
+			}
+
+			if tc.fatal {
+				req.ErrorIs(gotErr, ErrWatchEnded)
+				waitDone(t, p.Done())
+				watchErr := p.WatchErr()
+				req.ErrorIs(watchErr, ErrWatchEnded)
+				is.Equal(gotErr, watchErr)
+				return
+			}
+
+			is.NotErrorIs(gotErr, ErrWatchEnded)
+			select {
+			case <-p.Done():
+				t.Fatal("watch terminated on non-fatal error")
+			default:
+			}
+			req.NoError(p.WatchErr())
+
+			stop()
+			waitDone(t, p.Done())
+			req.NoError(p.WatchErr())
+		})
+	}
+}
+
+func TestWatch_PreservesErrorAndLifecycleSemantics(t *testing.T) {
+	t.Parallel()
+
+	t.Run("non-fatal errors keep watching and allow recovery before clean stop", func(t *testing.T) {
+		t.Parallel()
+		is := assert.New(t)
+		req := require.New(t)
+
+		dir := t.TempDir()
+		path := filepath.Join(dir, "app.yml")
+		req.NoError(os.WriteFile(path, []byte("a: 1\n"), 0o600))
+
+		iw, err := newInjectableWatcher()
+		req.NoError(err)
+
+		p := New()
+		p.AddPath(dir)
+		p.newWatcher = func() (dirWatcher, error) {
+			return iw, nil
+		}
+		req.NoError(p.Load())
+
+		errCh := make(chan error, 8)
+		var errCount atomic.Int64
+		stop, err := p.Watch(context.Background(), WatchOptions{
+			Debounce: 15 * time.Millisecond,
+			OnError: func(watchErr error) {
+				errCount.Add(1)
+				errCh <- watchErr
+			},
+		})
+		req.NoError(err)
+		t.Cleanup(func() {
+			stop()
+			waitDone(t, p.Done())
+		})
+
+		req.NoError(os.WriteFile(path, []byte("a: [broken\n"), 0o600))
+
+		var yamlErr error
+		select {
+		case yamlErr = <-errCh:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for invalid YAML error")
+		}
+		is.NotErrorIs(yamlErr, ErrWatchEnded)
+		req.NoError(p.WatchErr())
+
+		iw.injectError(fsnotify.ErrEventOverflow)
+
+		var overflowErr error
+		select {
+		case overflowErr = <-errCh:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for overflow error")
+		}
+		req.ErrorIs(overflowErr, fsnotify.ErrEventOverflow)
+		is.NotErrorIs(overflowErr, ErrWatchEnded)
+		req.NoError(p.WatchErr())
+
+		req.NoError(os.WriteFile(path, []byte("a: 2\n"), 0o600))
+		select {
+		case ok := <-p.NotifyChange():
+			req.True(ok)
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for recovery change event")
+		}
+
+		val, err := p.Get("a")
+		req.NoError(err)
+		is.Equal(2, val)
+		is.Equal(int64(2), errCount.Load())
+
+		stop()
+		waitDone(t, p.Done())
+		is.Equal(int64(2), errCount.Load())
+		req.NoError(p.WatchErr())
+	})
+
+	t.Run("fatal termination invokes OnError once before closing Done and NotifyChange", func(t *testing.T) {
+		t.Parallel()
+		is := assert.New(t)
+		req := require.New(t)
+
+		dir := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "app.yml"), []byte("a: 1\n"), 0o600))
+
+		iw, err := newInjectableWatcher()
+		req.NoError(err)
+
+		p := New()
+		p.AddPath(dir)
+		p.newWatcher = func() (dirWatcher, error) {
+			return iw, nil
+		}
+		req.NoError(p.Load())
+
+		var errCount atomic.Int64
+		errCh := make(chan error, 4)
+		stop, err := p.Watch(context.Background(), WatchOptions{
+			Debounce: 15 * time.Millisecond,
+			OnError: func(watchErr error) {
+				errCount.Add(1)
+				errCh <- watchErr
+			},
+		})
+		req.NoError(err)
+		t.Cleanup(func() {
+			stop()
+			waitDone(t, p.Done())
+		})
+
+		sentinel := errors.New("fatal watcher failure")
+		iw.injectError(sentinel)
+		waitDone(t, p.Done())
+
+		is.Equal(int64(1), errCount.Load())
+		var gotErr error
+		select {
+		case gotErr = <-errCh:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for fatal OnError")
+		}
+		req.ErrorIs(gotErr, ErrWatchEnded)
+		req.ErrorIs(gotErr, sentinel)
+		is.Equal(gotErr, p.WatchErr())
+
+		select {
+		case _, ok := <-p.NotifyChange():
+			is.False(ok)
+		default:
+			t.Fatal("NotifyChange was not closed after Done closed")
+		}
 	})
 }
 

@@ -36,6 +36,10 @@ const (
 // ErrNotLoaded is returned when DecodeStrict is called before any content has been successfully loaded.
 var ErrNotLoaded = errors.New("config: file provider not loaded")
 
+// ErrWatchEnded is wrapped by fatal watch termination errors reported via WatchOptions.OnError
+// and returned by FileProvider.WatchErr after Done closes.
+var ErrWatchEnded = errors.New("config: watch ended")
+
 type watchState uint8
 
 const (
@@ -92,6 +96,7 @@ type WatchOptions struct {
 	// Logger receives watch errors when non-nil.
 	Logger *slog.Logger
 	// OnError is called whenever a watcher or reload error occurs, if non-nil.
+	// Fatal watch errors that terminate watching wrap ErrWatchEnded; non-fatal errors do not.
 	OnError func(error)
 }
 
@@ -111,6 +116,7 @@ type FileProvider struct {
 	eventChan   chan bool
 	eventClosed bool
 	watchState  watchState
+	watchErr    error
 	doneChan    chan struct{}
 	newWatcher  func() (dirWatcher, error)
 }
@@ -178,6 +184,23 @@ func (p *FileProvider) NotifyChange() chan bool {
 // Done returns a channel that is closed after the watcher goroutine has exited.
 func (p *FileProvider) Done() <-chan struct{} {
 	return p.doneChan
+}
+
+// WatchErr returns the fatal error that terminated Watch after Done has closed, or nil if
+// Watch has not ended yet or exited due to caller cancellation (stop or ctx.Done).
+// Once Done is closed, WatchErr returns the final watch error without data races.
+func (p *FileProvider) WatchErr() error {
+	if p == nil {
+		return nil
+	}
+	select {
+	case <-p.doneChan:
+	default:
+		return nil
+	}
+	p.watchMu.Lock()
+	defer p.watchMu.Unlock()
+	return p.watchErr
 }
 
 // ConfigName return config file name.  The default config file name is "app.yml"
@@ -452,10 +475,13 @@ func (p *FileProvider) Get(key string) (interface{}, error) {
 // Watch watches the directory of the resolved config file and its symlink target directory
 // (if different), re-resolving symlinks on changes, and reloads the file on matching events
 // until ctx is canceled, the config link directory is removed, a non-overflow watcher error
-// occurs, or the returned stop function is called. Overflow errors (fsnotify.ErrEventOverflow)
-// are reported and trigger symlink re-resolution and a reload without stopping the watch.
-// Passing a nil ctx returns an error. The returned stop function cancels watching immediately
-// without waiting; wait on Done() outside any callback for the watcher goroutine to exit.
+// occurs, the watcher channels close unexpectedly, or the returned stop function is called.
+// Overflow errors (fsnotify.ErrEventOverflow) are reported and trigger symlink re-resolution
+// and a reload without stopping the watch. Fatal errors that terminate watching wrap
+// ErrWatchEnded when reported via OnError and are available from WatchErr after Done closes;
+// caller stop or context cancellation leaves WatchErr nil. Passing a nil ctx returns an error.
+// The returned stop function cancels watching immediately without waiting; wait on Done()
+// outside any callback for the watcher goroutine to exit.
 func (p *FileProvider) Watch(ctx context.Context, opts WatchOptions) (func(), error) {
 	if ctx == nil {
 		return nil, errors.New("config: nil context")
@@ -687,9 +713,11 @@ func (p *FileProvider) watchLoop(
 	debounce time.Duration,
 	opts WatchOptions,
 ) {
+	var endErr error
 	defer close(p.doneChan)
 	defer func() {
 		p.watchMu.Lock()
+		p.watchErr = endErr
 		p.watchState = watchStopped
 		p.watchMu.Unlock()
 		p.closeEventChan()
@@ -713,10 +741,11 @@ func (p *FileProvider) watchLoop(
 			return
 		case event, ok := <-events:
 			if !ok {
+				endErr = p.reportFatalError(ctx, opts, fmt.Errorf("%w: watcher closed", ErrWatchEnded))
 				return
 			}
 			if isWatchedDirRemoved(event, targets.linkDir) {
-				p.reportWatchError(ctx, opts, fmt.Errorf("config: watch directory removed: %s", targets.linkDir))
+				endErr = p.reportFatalError(ctx, opts, fmt.Errorf("%w: watch directory removed: %s", ErrWatchEnded, targets.linkDir))
 				return
 			}
 			if targets.watchedTargetDir != "" && isWatchedDirRemoved(event, targets.watchedTargetDir) {
@@ -742,10 +771,11 @@ func (p *FileProvider) watchLoop(
 			timerC = timer.C
 		case err, ok := <-errs:
 			if !ok {
+				endErr = p.reportFatalError(ctx, opts, fmt.Errorf("%w: watcher closed", ErrWatchEnded))
 				return
 			}
-			p.reportWatchError(ctx, opts, err)
 			if errors.Is(err, fsnotify.ErrEventOverflow) {
+				p.reportWatchError(ctx, opts, err)
 				_, swapErr, resolveErr := targets.reResolve(watcher)
 				if swapErr != nil {
 					targets.resolveFailed = true
@@ -766,6 +796,7 @@ func (p *FileProvider) watchLoop(
 				timerC = timer.C
 				continue
 			}
+			endErr = p.reportFatalError(ctx, opts, wrapWatchEndedError(err))
 			return
 		case <-timerC:
 			timerC = nil
@@ -810,11 +841,25 @@ func hasWatchableOp(event fsnotify.Event) bool {
 	return event.Has(fsnotify.Write) || event.Has(fsnotify.Create) || event.Has(fsnotify.Rename) || event.Has(fsnotify.Remove)
 }
 
-func (p *FileProvider) reportWatchError(ctx context.Context, opts WatchOptions, err error) {
+func wrapWatchEndedError(err error) error {
+	if err == nil {
+		return ErrWatchEnded
+	}
+	return fmt.Errorf("%w: %w", ErrWatchEnded, err)
+}
+
+func (p *FileProvider) reportFatalError(ctx context.Context, opts WatchOptions, err error) error {
+	if p.reportWatchError(ctx, opts, err) {
+		return err
+	}
+	return nil
+}
+
+func (p *FileProvider) reportWatchError(ctx context.Context, opts WatchOptions, err error) bool {
 	p.cbMu.Lock()
 	if ctx.Err() != nil {
 		p.cbMu.Unlock()
-		return
+		return false
 	}
 	logger := opts.Logger
 	onError := opts.OnError
@@ -826,6 +871,7 @@ func (p *FileProvider) reportWatchError(ctx context.Context, opts WatchOptions, 
 	if onError != nil {
 		onError(err)
 	}
+	return true
 }
 
 func (p *FileProvider) emitChange(ctx context.Context) {

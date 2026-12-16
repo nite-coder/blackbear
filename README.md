@@ -4,7 +4,7 @@ A Go light framework helps to develop your application faster.
 ## Features:
 
 * `logging` - a structured logger library, support console, JSON, Graylog output/handles
-* `config` - config management library, supporting JSON/YAML files, env vars, stoppable symlink-aware file watching, multi-listener change notifications, strict struct scanning, and strict YAML decoding
+* `config` - config management library, supporting JSON/YAML files, env vars, stoppable symlink-aware file watching with fatal end-reason reporting (`ErrWatchEnded` / `WatchErr()`), multi-listener change notifications, strict struct scanning, and strict YAML decoding
 * `web` - a HTTP web framework (deprecated)
 * `request` - a HTTP Client library.  The syntax looks like SuperAgent
 * `cache` - a cache lirary 
