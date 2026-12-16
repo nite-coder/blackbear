@@ -38,6 +38,46 @@ const (
 	watchStopped
 )
 
+type dirWatcher interface {
+	Add(name string) error
+	Remove(name string) error
+	Close() error
+	Events() <-chan fsnotify.Event
+	Errors() <-chan error
+}
+
+type fsnotifyWatcher struct {
+	watcher *fsnotify.Watcher
+}
+
+func newFSNotifyWatcher() (dirWatcher, error) {
+	watcher, err := fsnotify.NewWatcher()
+	if err != nil {
+		return nil, err
+	}
+	return &fsnotifyWatcher{watcher: watcher}, nil
+}
+
+func (w *fsnotifyWatcher) Add(name string) error {
+	return w.watcher.Add(name)
+}
+
+func (w *fsnotifyWatcher) Remove(name string) error {
+	return w.watcher.Remove(name)
+}
+
+func (w *fsnotifyWatcher) Close() error {
+	return w.watcher.Close()
+}
+
+func (w *fsnotifyWatcher) Events() <-chan fsnotify.Event {
+	return w.watcher.Events
+}
+
+func (w *fsnotifyWatcher) Errors() <-chan error {
+	return w.watcher.Errors
+}
+
 // WatchOptions configures FileProvider.Watch.
 type WatchOptions struct {
 	// Debounce is the trailing quiet period after the last matching event before reloading.
@@ -66,6 +106,7 @@ type FileProvider struct {
 	eventClosed bool
 	watchState  watchState
 	doneChan    chan struct{}
+	newWatcher  func() (dirWatcher, error)
 }
 
 func New() *FileProvider {
@@ -364,11 +405,13 @@ func (p *FileProvider) Get(key string) (interface{}, error) {
 	return nil, config.ErrKeyNotFound
 }
 
-// Watch watches the directory of the resolved config file and reloads it on matching changes
-// until ctx is canceled, the watched directory is removed, the watcher errors, or the returned
-// stop function is called. Passing a nil ctx returns an error. The returned stop function cancels
-// watching immediately without waiting; wait on Done() outside any callback for the watcher
-// goroutine to exit.
+// Watch watches the directory of the resolved config file and its symlink target directory
+// (if different), re-resolving symlinks on changes, and reloads the file on matching events
+// until ctx is canceled, the config link directory is removed, a non-overflow watcher error
+// occurs, or the returned stop function is called. Overflow errors (fsnotify.ErrEventOverflow)
+// are reported and trigger symlink re-resolution and a reload without stopping the watch.
+// Passing a nil ctx returns an error. The returned stop function cancels watching immediately
+// without waiting; wait on Done() outside any callback for the watcher goroutine to exit.
 func (p *FileProvider) Watch(ctx context.Context, opts WatchOptions) (func(), error) {
 	if ctx == nil {
 		return nil, errors.New("config: nil context")
@@ -390,13 +433,17 @@ func (p *FileProvider) Watch(ctx context.Context, opts WatchOptions) (func(), er
 	case watchIdle:
 	}
 
-	watcher, err := fsnotify.NewWatcher()
+	newW := p.newWatcher
+	if newW == nil {
+		newW = newFSNotifyWatcher
+	}
+	watcher, err := newW()
 	if err != nil {
 		return nil, err
 	}
 
-	watchDir := filepath.Dir(configPath)
-	if err := watcher.Add(watchDir); err != nil {
+	targets, err := initWatchTargets(configPath, watcher)
+	if err != nil {
 		_ = watcher.Close()
 		return nil, err
 	}
@@ -419,7 +466,7 @@ func (p *FileProvider) Watch(ctx context.Context, opts WatchOptions) (func(), er
 		})
 	}
 
-	go p.watchLoop(watchCtx, watcher, watchDir, filepath.Base(configPath), debounce, opts)
+	go p.watchLoop(watchCtx, watcher, targets, debounce, opts)
 
 	return stop, nil
 }
@@ -437,11 +484,138 @@ func effectiveDebounce(d time.Duration) time.Duration {
 	return d
 }
 
+type watchTargets struct {
+	linkPath         string
+	linkDir          string
+	linkName         string
+	targetPath       string
+	targetName       string
+	watchedTargetDir string
+	resolveFailed    bool
+}
+
+func initWatchTargets(configPath string, watcher dirWatcher) (*watchTargets, error) {
+	linkPath := filepath.Clean(configPath)
+	linkDir := filepath.Dir(linkPath)
+	linkName := filepath.Base(linkPath)
+
+	resolved, err := filepath.EvalSymlinks(linkPath)
+	if err != nil {
+		return nil, err
+	}
+	targetPath := filepath.Clean(resolved)
+	targetDir := filepath.Dir(targetPath)
+	targetName := filepath.Base(targetPath)
+
+	if err := watcher.Add(linkDir); err != nil {
+		return nil, err
+	}
+
+	watchedTargetDir := ""
+	if !sameDir(linkDir, targetDir) {
+		if err := watcher.Add(targetDir); err != nil {
+			return nil, err
+		}
+		watchedTargetDir = targetDir
+	}
+
+	return &watchTargets{
+		linkPath:         linkPath,
+		linkDir:          linkDir,
+		linkName:         linkName,
+		targetPath:       targetPath,
+		targetName:       targetName,
+		watchedTargetDir: watchedTargetDir,
+	}, nil
+}
+
+func sameDir(a, b string) bool {
+	if filepath.Clean(a) == filepath.Clean(b) {
+		return true
+	}
+	infoA, errA := os.Stat(a)
+	if errA != nil {
+		return false
+	}
+	infoB, errB := os.Stat(b)
+	if errB != nil {
+		return false
+	}
+	return os.SameFile(infoA, infoB)
+}
+
+func (t *watchTargets) reResolve(watcher dirWatcher) (changed bool, swapErr error, resolveErr error) {
+	resolved, err := filepath.EvalSymlinks(t.linkPath)
+	if err != nil {
+		return false, nil, err
+	}
+	resolved = filepath.Clean(resolved)
+	changed = resolved != t.targetPath || t.resolveFailed
+	t.resolveFailed = false
+	t.targetPath = resolved
+	t.targetName = filepath.Base(resolved)
+
+	newTargetDir := filepath.Dir(resolved)
+	newWatchedDir := ""
+	if !sameDir(t.linkDir, newTargetDir) {
+		newWatchedDir = newTargetDir
+	}
+
+	if newWatchedDir != t.watchedTargetDir {
+		if newWatchedDir != "" {
+			if addErr := watcher.Add(newWatchedDir); addErr != nil {
+				return changed, addErr, nil
+			}
+		}
+		if t.watchedTargetDir != "" {
+			_ = watcher.Remove(t.watchedTargetDir)
+		}
+		t.watchedTargetDir = newWatchedDir
+	}
+
+	return changed, nil, nil
+}
+
+func (t *watchTargets) handleEvent(event fsnotify.Event, watcher dirWatcher) (reload bool, err error) {
+	if !hasWatchableOp(event) {
+		return false, nil
+	}
+
+	cleanName := filepath.Clean(event.Name)
+	dir := filepath.Dir(cleanName)
+	base := filepath.Base(cleanName)
+
+	if dir == t.linkDir {
+		direct := base == t.linkName || base == "..data"
+		if direct || event.Has(fsnotify.Create|fsnotify.Rename|fsnotify.Remove) {
+			wasFailed := t.resolveFailed
+			changed, swapErr, resolveErr := t.reResolve(watcher)
+			if resolveErr != nil {
+				t.resolveFailed = true
+				if !wasFailed || (direct && event.Has(fsnotify.Create|fsnotify.Rename|fsnotify.Write)) {
+					return false, resolveErr
+				}
+				return false, nil
+			}
+			if direct || changed {
+				return true, swapErr
+			}
+		}
+
+		return t.watchedTargetDir == "" && base == t.targetName, nil
+	}
+
+	if t.watchedTargetDir != "" && dir == t.watchedTargetDir {
+		return base == t.targetName, nil
+	}
+
+	return false, nil
+}
+
 func (p *FileProvider) watchLoop(
 	ctx context.Context,
-	watcher *fsnotify.Watcher,
-	watchDir string,
-	targetName string,
+	watcher dirWatcher,
+	targets *watchTargets,
 	debounce time.Duration,
 	opts WatchOptions,
 ) {
@@ -462,33 +636,48 @@ func (p *FileProvider) watchLoop(
 		}
 	}()
 
+	events := watcher.Events()
+	errs := watcher.Errors()
+
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case event, ok := <-watcher.Events:
+		case event, ok := <-events:
 			if !ok {
 				return
 			}
-			if isWatchedDirRemoved(event, watchDir) {
-				p.reportWatchError(ctx, opts, fmt.Errorf("config: watch directory removed: %s", watchDir))
+			if isWatchedDirRemoved(event, targets.linkDir) {
+				p.reportWatchError(ctx, opts, fmt.Errorf("config: watch directory removed: %s", targets.linkDir))
 				return
 			}
-			if !isWatchedEvent(event, targetName) {
+			reload, watchErr := targets.handleEvent(event, watcher)
+			if watchErr != nil {
+				p.reportWatchError(ctx, opts, watchErr)
+			}
+			if !reload {
 				continue
 			}
-			if timer == nil {
-				timer = time.NewTimer(debounce)
-			} else {
-				stopAndDrainTimer(timer)
-				timer.Reset(debounce)
-			}
+			timer = resetDebounceTimer(timer, debounce)
 			timerC = timer.C
-		case err, ok := <-watcher.Errors:
+		case err, ok := <-errs:
 			if !ok {
 				return
 			}
 			p.reportWatchError(ctx, opts, err)
+			if errors.Is(err, fsnotify.ErrEventOverflow) {
+				_, swapErr, resolveErr := targets.reResolve(watcher)
+				if resolveErr != nil {
+					targets.resolveFailed = true
+					continue
+				}
+				if swapErr != nil {
+					p.reportWatchError(ctx, opts, swapErr)
+				}
+				timer = resetDebounceTimer(timer, debounce)
+				timerC = timer.C
+				continue
+			}
 			return
 		case <-timerC:
 			timerC = nil
@@ -502,6 +691,15 @@ func (p *FileProvider) watchLoop(
 			}
 		}
 	}
+}
+
+func resetDebounceTimer(timer *time.Timer, debounce time.Duration) *time.Timer {
+	if timer == nil {
+		return time.NewTimer(debounce)
+	}
+	stopAndDrainTimer(timer)
+	timer.Reset(debounce)
+	return timer
 }
 
 func stopAndDrainTimer(timer *time.Timer) {
@@ -520,12 +718,8 @@ func isWatchedDirRemoved(event fsnotify.Event, watchDir string) bool {
 	return filepath.Clean(event.Name) == watchDir
 }
 
-func isWatchedEvent(event fsnotify.Event, targetName string) bool {
-	if !event.Has(fsnotify.Write) && !event.Has(fsnotify.Create) && !event.Has(fsnotify.Rename) && !event.Has(fsnotify.Remove) {
-		return false
-	}
-	base := filepath.Base(event.Name)
-	return base == targetName || base == "..data"
+func hasWatchableOp(event fsnotify.Event) bool {
+	return event.Has(fsnotify.Write) || event.Has(fsnotify.Create) || event.Has(fsnotify.Rename) || event.Has(fsnotify.Remove)
 }
 
 func (p *FileProvider) reportWatchError(ctx context.Context, opts WatchOptions, err error) {

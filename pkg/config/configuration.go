@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -20,6 +21,11 @@ var (
 )
 
 type ChangedEvent func() error
+
+type changeListener struct {
+	fn      ChangedEvent
+	removed bool
+}
 
 type providerEntry struct {
 	cbMu     sync.Mutex
@@ -54,11 +60,29 @@ func (e *providerEntry) forward(ctx context.Context, ch <-chan bool) {
 			}
 			cfg.rwMutex.RLock()
 			fn := cfg.changedEvent
+			listeners := append([]*changeListener(nil), cfg.listeners...)
 			cfg.rwMutex.RUnlock()
 			e.cbMu.Unlock()
 
 			if fn != nil {
 				_ = fn()
+			}
+
+			for _, l := range listeners {
+				e.cbMu.Lock()
+				if ctx.Err() != nil {
+					e.cbMu.Unlock()
+					return
+				}
+				cfg.rwMutex.RLock()
+				removed := l.removed
+				listenerFn := l.fn
+				cfg.rwMutex.RUnlock()
+				e.cbMu.Unlock()
+
+				if !removed && listenerFn != nil {
+					_ = listenerFn()
+				}
 			}
 		}
 	}
@@ -70,6 +94,7 @@ type Configuration struct {
 	stopping     []*providerEntry
 	rwMutex      sync.RWMutex
 	changedEvent ChangedEvent
+	listeners    []*changeListener
 }
 
 func new() *Configuration {
@@ -85,6 +110,38 @@ func OnChangedEvent(event ChangedEvent) {
 	cfg.rwMutex.Lock()
 	cfg.changedEvent = event
 	cfg.rwMutex.Unlock()
+}
+
+// AddChangeListener registers a callback invoked in registration order whenever any provider
+// notifies a config change, and returns a function that removes only this listener.
+// Calling the returned remove function is safe from any goroutine (including inside a
+// listener) and idempotent; it cancels without waiting, and no new invocation of this
+// listener will start after remove returns (an invocation already started before remove
+// returns runs to completion). Passing nil returns a no-op remove function.
+func AddChangeListener(event ChangedEvent) func() {
+	if event == nil {
+		return func() {}
+	}
+
+	listener := &changeListener{fn: event}
+	cfg.rwMutex.Lock()
+	cfg.listeners = append(cfg.listeners, listener)
+	cfg.rwMutex.Unlock()
+
+	var removeOnce sync.Once
+	return func() {
+		removeOnce.Do(func() {
+			cfg.rwMutex.Lock()
+			listener.removed = true
+			for i, item := range cfg.listeners {
+				if item == listener {
+					cfg.listeners = slices.Delete(cfg.listeners, i, i+1)
+					break
+				}
+			}
+			cfg.rwMutex.Unlock()
+		})
+	}
 }
 
 // AddProvider registers a provider for config lookups and change notifications.

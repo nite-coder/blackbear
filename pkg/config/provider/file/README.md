@@ -19,9 +19,9 @@
 
 ## 目錄監看與生命週期
 
-- `Watch(ctx, WatchOptions)` 不接受 `nil` `ctx`（傳入 `nil` 會回傳錯誤）。開始監看時會固定使用當下解析到的設定檔路徑（多個 `AddPath` 時不再於候選目錄間換檔），監看該路徑所在目錄並以檔名過濾（同時支援原地寫入、寫暫存檔後原子 `rename`、編輯器備份 `rename`，以及 `..data` symlink 切換），每次重讀依作業系統解析該路徑（含 symlink）。
-- 設定檔本身被刪除或 `rename` 移走時，去抖動後讀檔失敗會回報錯誤並保留原有設定，同時繼續監看該目錄；檔案恢復後會重新載入並送出變更事件。
-- 若被監看的目錄本身被刪除或底層 watcher 回報錯誤，會回報錯誤後結束本次監看（關閉 watcher、`NotifyChange()` 與 `Done()` channel），行程不結束；若刪目錄前檔案先被刪且已超過 `Debounce` 時間，會先多回報一次讀不到檔案的錯誤。要重新監看須建立新的 `FileProvider`。
+- `Watch(ctx, WatchOptions)` 不接受 `nil` `ctx`（傳入 `nil` 會回傳錯誤）。開始監看時會固定使用當下解析到的設定檔路徑（多個 `AddPath` 時不再於候選目錄間換檔），並以 `filepath.EvalSymlinks` 解析設定檔路徑，同時監看連結所在目錄與解析後目標所在目錄（相同目錄時只監看一個）。連結目錄中發生連結檔名、`..data` 或使解析結果改變的事件時會重新解析，若目標目錄改變則自動加入新目標目錄並移除舊目標目錄後排一次重讀；目標目錄中檔名等於解析後目標檔名的事件亦會排一次重讀（支援同目錄不同檔名 symlink、跨目錄 symlink、原子 `rename`、編輯器備份 `rename`、`..data` 切換與換連結後直接改新目標檔）。每次重讀照舊由作業系統解析連結路徑。
+- 當連結目錄事件觸發當下重新解析失敗（例如連結或檔案暫時不存在）時，會立即透過 `Logger`/`OnError` 回報一次錯誤、維持原有監看目錄與設定不變且不排程重讀，並繼續監看等待下一個事件再重新解析；若去抖動後讀檔失敗，亦會回報錯誤並保留原有設定同時繼續監看。檔案或連結恢復後會重新解析、載入並送出變更事件。
+- 只有連結所在目錄本身被刪除／改名，或底層 watcher 回報非溢出錯誤時，才會回報錯誤並結束本次監看（關閉 watcher、`NotifyChange()` 與 `Done()` channel，行程不結束）；若另行監看的目標目錄被移除，監看不結束。若底層 watcher 回報 `fsnotify.ErrEventOverflow`，會回報一次錯誤、重新解析 symlink 並排一次重讀，不重建 watcher 而繼續監看。要於監看結束後重新監看須建立新的 `FileProvider`。
 - `WatchOptions.Debounce` 為最後一次相符事件後的尾端去抖動等待時間，非正數時預設為 `DefaultWatchDebounce`（2 秒）。
 - 建立或加入監看失敗直接回傳 `error`；監看過程中的錯誤交由 `WatchOptions.Logger`（`*slog.Logger`）與 `WatchOptions.OnError` 回報，不使用標準函式庫的 `log` 套件結束行程或印出訊息。
 - 取消 `ctx` 或呼叫 `Watch` 回傳的 `stop()` 只取消而不等待，在任何 goroutine（含 `OnError` 回呼內）呼叫皆立即返回；`OnError`／`Logger` 回報前會在鎖內確認尚未取消並釋放鎖再執行。若某次回報已在 `stop()` 返回前通過鎖內檢查（每個監看實例至多一次），該次仍會執行，語意與 `time.Timer.Stop`、`context.AfterFunc` 相同。

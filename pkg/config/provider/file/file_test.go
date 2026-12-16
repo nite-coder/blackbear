@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/fsnotify/fsnotify"
 	"github.com/nite-coder/blackbear/pkg/config"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -1724,4 +1725,490 @@ ts_quoted: "2026-12-16T10:00:00Z"
 	require.NoError(t, err)
 	assert.True(t, reflect.DeepEqual(expected, raw), "got %#v, want %#v", raw, expected)
 	t.Logf("yaml_cache_snapshot: %#v", raw)
+}
+
+func TestWatch_SymlinkTargetInOtherDirectory(t *testing.T) {
+	t.Cleanup(func() {
+		goleak.VerifyNone(t)
+	})
+
+	root := t.TempDir()
+	linkDir := filepath.Join(root, "conf")
+	targetDir := filepath.Join(root, "releases", "v1")
+	require.NoError(t, os.MkdirAll(linkDir, 0o750))
+	require.NoError(t, os.MkdirAll(targetDir, 0o750))
+
+	targetPath := filepath.Join(targetDir, "app.yml")
+	require.NoError(t, os.WriteFile(targetPath, []byte("a: 1\n"), 0o600))
+	require.NoError(t, os.Symlink(targetPath, filepath.Join(linkDir, "app.yml")))
+
+	p, changed, count, _ := setupWatchedConfig(t, linkDir, WatchOptions{
+		Debounce: 20 * time.Millisecond,
+	})
+
+	require.NoError(t, os.WriteFile(targetPath, []byte("a: 2\n"), 0o600))
+	waitForEvent(t, changed)
+	val, err := p.Get("a")
+	require.NoError(t, err)
+	assert.Equal(t, 2, val)
+	assert.Equal(t, int64(1), count.Load())
+
+	require.NoError(t, os.WriteFile(filepath.Join(targetDir, "other.yml"), []byte("x: 1\n"), 0o600))
+	assert.Never(t, func() bool {
+		return count.Load() > 1
+	}, 60*time.Millisecond, 5*time.Millisecond)
+
+	require.NoError(t, os.WriteFile(targetPath, []byte("a: 3\n"), 0o600))
+	waitForEvent(t, changed)
+	val, err = p.Get("a")
+	require.NoError(t, err)
+	assert.Equal(t, 3, val)
+	assert.Equal(t, int64(2), count.Load())
+}
+
+func TestWatch_SymlinkIntermediateDirSwap(t *testing.T) {
+	t.Cleanup(func() {
+		goleak.VerifyNone(t)
+	})
+
+	root := t.TempDir()
+	linkDir := filepath.Join(root, "conf")
+	v1Dir := filepath.Join(root, "v1")
+	v2Dir := filepath.Join(root, "v2")
+	require.NoError(t, os.MkdirAll(linkDir, 0o750))
+	require.NoError(t, os.MkdirAll(v1Dir, 0o750))
+	require.NoError(t, os.MkdirAll(v2Dir, 0o750))
+
+	require.NoError(t, os.WriteFile(filepath.Join(v1Dir, "app.yml"), []byte("a: 1\n"), 0o600))
+	v2File := filepath.Join(v2Dir, "app.yml")
+	require.NoError(t, os.WriteFile(v2File, []byte("a: 2\n"), 0o600))
+
+	currentLink := filepath.Join(linkDir, "current")
+	require.NoError(t, os.Symlink(v1Dir, currentLink))
+	require.NoError(t, os.Symlink(filepath.Join("current", "app.yml"), filepath.Join(linkDir, "app.yml")))
+
+	p, changed, count, _ := setupWatchedConfig(t, linkDir, WatchOptions{
+		Debounce: 20 * time.Millisecond,
+	})
+
+	tmpLink := filepath.Join(linkDir, "current_tmp")
+	require.NoError(t, os.Symlink(v2Dir, tmpLink))
+	require.NoError(t, os.Rename(tmpLink, currentLink))
+
+	waitForEvent(t, changed)
+	val, err := p.Get("a")
+	require.NoError(t, err)
+	assert.Equal(t, 2, val)
+	assert.Equal(t, int64(1), count.Load())
+
+	require.NoError(t, os.WriteFile(v2File, []byte("a: 3\n"), 0o600))
+	waitForEvent(t, changed)
+	val, err = p.Get("a")
+	require.NoError(t, err)
+	assert.Equal(t, 3, val)
+	assert.Equal(t, int64(2), count.Load())
+}
+
+func TestWatch_SymlinkDataSwapAndEditNewTarget(t *testing.T) {
+	t.Cleanup(func() {
+		goleak.VerifyNone(t)
+	})
+
+	dir := t.TempDir()
+	v1Dir := filepath.Join(dir, "..v1")
+	v2Dir := filepath.Join(dir, "..v2")
+	require.NoError(t, os.MkdirAll(v1Dir, 0o750))
+	require.NoError(t, os.MkdirAll(v2Dir, 0o750))
+
+	require.NoError(t, os.WriteFile(filepath.Join(v1Dir, "app.yml"), []byte("a: 1\n"), 0o600))
+	v2File := filepath.Join(v2Dir, "app.yml")
+	require.NoError(t, os.WriteFile(v2File, []byte("a: 2\n"), 0o600))
+
+	dataLink := filepath.Join(dir, "..data")
+	require.NoError(t, os.Symlink("..v1", dataLink))
+	require.NoError(t, os.Symlink(filepath.Join("..data", "app.yml"), filepath.Join(dir, "app.yml")))
+
+	p, changed, count, _ := setupWatchedConfig(t, dir, WatchOptions{
+		Debounce: 20 * time.Millisecond,
+	})
+
+	tmpLink := filepath.Join(dir, "..data_tmp")
+	require.NoError(t, os.Symlink("..v2", tmpLink))
+	require.NoError(t, os.Rename(tmpLink, dataLink))
+
+	waitForEvent(t, changed)
+	val, err := p.Get("a")
+	require.NoError(t, err)
+	assert.Equal(t, 2, val)
+	assert.Equal(t, int64(1), count.Load())
+
+	require.NoError(t, os.RemoveAll(v1Dir))
+	assert.Never(t, func() bool {
+		return count.Load() > 1
+	}, 60*time.Millisecond, 5*time.Millisecond)
+
+	require.NoError(t, os.WriteFile(v2File, []byte("a: 3\n"), 0o600))
+
+	waitForEvent(t, changed)
+	val, err = p.Get("a")
+	require.NoError(t, err)
+	assert.Equal(t, 3, val)
+	assert.Equal(t, int64(2), count.Load())
+
+	assert.Never(t, func() bool {
+		return count.Load() > 2
+	}, 60*time.Millisecond, 5*time.Millisecond)
+}
+
+func TestWatch_SymlinkTargetInSameDirectoryDifferentName(t *testing.T) {
+	t.Cleanup(func() {
+		goleak.VerifyNone(t)
+	})
+
+	dir := t.TempDir()
+	realPath := filepath.Join(dir, "real.yml")
+	require.NoError(t, os.WriteFile(realPath, []byte("a: 1\n"), 0o600))
+	require.NoError(t, os.Symlink("real.yml", filepath.Join(dir, "app.yml")))
+
+	p, changed, count, _ := setupWatchedConfig(t, dir, WatchOptions{
+		Debounce: 20 * time.Millisecond,
+	})
+
+	require.NoError(t, os.WriteFile(realPath, []byte("a: 2\n"), 0o600))
+	waitForEvent(t, changed)
+	val, err := p.Get("a")
+	require.NoError(t, err)
+	assert.Equal(t, 2, val)
+	assert.Equal(t, int64(1), count.Load())
+
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "other.yml"), []byte("x: 9\n"), 0o600))
+	assert.Never(t, func() bool {
+		return count.Load() > 1
+	}, 60*time.Millisecond, 5*time.Millisecond)
+
+	require.NoError(t, os.WriteFile(realPath, []byte("a: 3\n"), 0o600))
+	waitForEvent(t, changed)
+	val, err = p.Get("a")
+	require.NoError(t, err)
+	assert.Equal(t, 3, val)
+	assert.Equal(t, int64(2), count.Load())
+}
+
+func TestWatch_SymlinkBrokenTemporarilyReportsOnceAndRecovers(t *testing.T) {
+	t.Cleanup(func() {
+		goleak.VerifyNone(t)
+	})
+
+	root := t.TempDir()
+	linkDir := filepath.Join(root, "conf")
+	v1Dir := filepath.Join(root, "v1")
+	v2Dir := filepath.Join(root, "v2")
+	require.NoError(t, os.MkdirAll(linkDir, 0o750))
+	require.NoError(t, os.MkdirAll(v1Dir, 0o750))
+	require.NoError(t, os.MkdirAll(v2Dir, 0o750))
+
+	require.NoError(t, os.WriteFile(filepath.Join(v1Dir, "app.yml"), []byte("a: 1\n"), 0o600))
+	v2File := filepath.Join(v2Dir, "app.yml")
+	require.NoError(t, os.WriteFile(v2File, []byte("a: 2\n"), 0o600))
+
+	linkPath := filepath.Join(linkDir, "app.yml")
+	require.NoError(t, os.Symlink(filepath.Join(v1Dir, "app.yml"), linkPath))
+
+	errCh := make(chan error, 8)
+	var errCount atomic.Int64
+	p, changed, count, _ := setupWatchedConfig(t, linkDir, WatchOptions{
+		Debounce: 20 * time.Millisecond,
+		OnError: func(err error) {
+			errCount.Add(1)
+			errCh <- err
+		},
+	})
+
+	require.NoError(t, os.Remove(linkPath))
+	select {
+	case err := <-errCh:
+		require.Error(t, err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for resolution error")
+	}
+
+	select {
+	case <-p.Done():
+		t.Fatal("watch terminated when symlink temporarily disappeared")
+	default:
+	}
+
+	assert.Equal(t, int64(0), count.Load())
+	val, err := p.Get("a")
+	require.NoError(t, err)
+	assert.Equal(t, 1, val)
+
+	require.NoError(t, os.WriteFile(filepath.Join(linkDir, "other.yml"), []byte("x: 1\n"), 0o600))
+	assert.Never(t, func() bool {
+		return errCount.Load() > 1 || count.Load() > 0
+	}, 60*time.Millisecond, 5*time.Millisecond)
+
+	require.NoError(t, os.Symlink(v2File, linkPath))
+	waitForEvent(t, changed)
+	val, err = p.Get("a")
+	require.NoError(t, err)
+	assert.Equal(t, 2, val)
+	assert.Equal(t, int64(1), count.Load())
+	assert.Equal(t, int64(1), errCount.Load())
+
+	require.NoError(t, os.WriteFile(v2File, []byte("a: 3\n"), 0o600))
+	waitForEvent(t, changed)
+	val, err = p.Get("a")
+	require.NoError(t, err)
+	assert.Equal(t, 3, val)
+	assert.Equal(t, int64(2), count.Load())
+	assert.Equal(t, int64(1), errCount.Load())
+}
+
+type injectableWatcher struct {
+	inner         *fsnotify.Watcher
+	eventsCh      chan fsnotify.Event
+	errorsCh      chan error
+	injectedErrCh chan error
+	dropEvents    atomic.Bool
+	closeOnce     sync.Once
+	stopCh        chan struct{}
+	wg            sync.WaitGroup
+}
+
+func newInjectableWatcher() (*injectableWatcher, error) {
+	inner, err := fsnotify.NewWatcher()
+	if err != nil {
+		return nil, err
+	}
+	w := &injectableWatcher{
+		inner:         inner,
+		eventsCh:      make(chan fsnotify.Event, 64),
+		errorsCh:      make(chan error, 16),
+		injectedErrCh: make(chan error, 16),
+		stopCh:        make(chan struct{}),
+	}
+	w.wg.Add(1)
+	go w.forward()
+	return w, nil
+}
+
+func (w *injectableWatcher) forward() {
+	defer w.wg.Done()
+	defer close(w.eventsCh)
+	defer close(w.errorsCh)
+
+	for {
+		select {
+		case <-w.stopCh:
+			return
+		case ev, ok := <-w.inner.Events:
+			if !ok {
+				return
+			}
+			if w.dropEvents.Load() {
+				continue
+			}
+			select {
+			case w.eventsCh <- ev:
+			case <-w.stopCh:
+				return
+			}
+		case err, ok := <-w.inner.Errors:
+			if !ok {
+				return
+			}
+			select {
+			case w.errorsCh <- err:
+			case <-w.stopCh:
+				return
+			}
+		case err := <-w.injectedErrCh:
+			select {
+			case w.errorsCh <- err:
+			case <-w.stopCh:
+				return
+			}
+		}
+	}
+}
+
+func (w *injectableWatcher) injectError(err error) {
+	select {
+	case w.injectedErrCh <- err:
+	case <-w.stopCh:
+	}
+}
+
+func (w *injectableWatcher) Add(name string) error {
+	return w.inner.Add(name)
+}
+
+func (w *injectableWatcher) Remove(name string) error {
+	return w.inner.Remove(name)
+}
+
+func (w *injectableWatcher) Close() error {
+	var err error
+	w.closeOnce.Do(func() {
+		close(w.stopCh)
+		err = w.inner.Close()
+		w.wg.Wait()
+	})
+	return err
+}
+
+func (w *injectableWatcher) Events() <-chan fsnotify.Event {
+	return w.eventsCh
+}
+
+func (w *injectableWatcher) Errors() <-chan error {
+	return w.errorsCh
+}
+
+func TestWatch_OverflowReloadsAndContinues(t *testing.T) {
+	t.Cleanup(func() {
+		goleak.VerifyNone(t)
+	})
+	cleanupProviders(t)
+	t.Cleanup(func() {
+		config.OnChangedEvent(nil)
+	})
+	config.RemoveAllPrividers()
+
+	dir := t.TempDir()
+	v1Dir := filepath.Join(dir, "..v1")
+	v2Dir := filepath.Join(dir, "..v2")
+	require.NoError(t, os.MkdirAll(v1Dir, 0o750))
+	require.NoError(t, os.MkdirAll(v2Dir, 0o750))
+
+	require.NoError(t, os.WriteFile(filepath.Join(v1Dir, "app.yml"), []byte("a: 1\n"), 0o600))
+	v2File := filepath.Join(v2Dir, "app.yml")
+	require.NoError(t, os.WriteFile(v2File, []byte("a: 2\n"), 0o600))
+
+	dataLink := filepath.Join(dir, "..data")
+	require.NoError(t, os.Symlink("..v1", dataLink))
+	require.NoError(t, os.Symlink(filepath.Join("..data", "app.yml"), filepath.Join(dir, "app.yml")))
+
+	iw, err := newInjectableWatcher()
+	require.NoError(t, err)
+
+	p := New()
+	p.AddPath(dir)
+	p.newWatcher = func() (dirWatcher, error) {
+		return iw, nil
+	}
+	require.NoError(t, p.Load())
+
+	var count atomic.Int64
+	changed := make(chan struct{}, 8)
+	config.OnChangedEvent(func() error {
+		count.Add(1)
+		changed <- struct{}{}
+		return nil
+	})
+	stopAdd, addDone := config.AddProviderWithContext(context.Background(), p)
+
+	errCh := make(chan error, 8)
+	var errCount atomic.Int64
+	stopWatch, err := p.Watch(context.Background(), WatchOptions{
+		Debounce: 20 * time.Millisecond,
+		OnError: func(watchErr error) {
+			errCount.Add(1)
+			errCh <- watchErr
+		},
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		stopWatch()
+		stopAdd()
+		waitDone(t, p.Done())
+		waitDone(t, addDone)
+	})
+
+	iw.dropEvents.Store(true)
+	tmpLink := filepath.Join(dir, "..data_tmp")
+	require.NoError(t, os.Symlink("..v2", tmpLink))
+	require.NoError(t, os.Rename(tmpLink, dataLink))
+	iw.injectError(fsnotify.ErrEventOverflow)
+
+	select {
+	case watchErr := <-errCh:
+		require.ErrorIs(t, watchErr, fsnotify.ErrEventOverflow)
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for overflow error")
+	}
+
+	waitForEvent(t, changed)
+	val, err := p.Get("a")
+	require.NoError(t, err)
+	assert.Equal(t, 2, val)
+	assert.Equal(t, int64(1), count.Load())
+	assert.Equal(t, int64(1), errCount.Load())
+
+	select {
+	case <-p.Done():
+		t.Fatal("watch terminated on ErrEventOverflow")
+	default:
+	}
+
+	iw.dropEvents.Store(false)
+	require.NoError(t, os.WriteFile(v2File, []byte("a: 3\n"), 0o600))
+
+	waitForEvent(t, changed)
+	val, err = p.Get("a")
+	require.NoError(t, err)
+	assert.Equal(t, 3, val)
+	assert.Equal(t, int64(2), count.Load())
+	assert.Equal(t, int64(1), errCount.Load())
+}
+
+func TestWatch_NonOverflowWatcherErrorStopsWatch(t *testing.T) {
+	t.Cleanup(func() {
+		goleak.VerifyNone(t)
+	})
+
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "app.yml"), []byte("a: 1\n"), 0o600))
+
+	iw, err := newInjectableWatcher()
+	require.NoError(t, err)
+
+	p := New()
+	p.AddPath(dir)
+	p.newWatcher = func() (dirWatcher, error) {
+		return iw, nil
+	}
+	require.NoError(t, p.Load())
+
+	errCh := make(chan error, 4)
+	stopWatch, err := p.Watch(context.Background(), WatchOptions{
+		Debounce: 20 * time.Millisecond,
+		OnError: func(watchErr error) {
+			errCh <- watchErr
+		},
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		stopWatch()
+		waitDone(t, p.Done())
+	})
+
+	sentinel := errors.New("watcher failed")
+	iw.injectError(sentinel)
+
+	select {
+	case watchErr := <-errCh:
+		require.ErrorIs(t, watchErr, sentinel)
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for non-overflow watcher error")
+	}
+
+	waitDone(t, p.Done())
+	select {
+	case _, ok := <-p.NotifyChange():
+		require.False(t, ok)
+	default:
+		t.Fatal("NotifyChange was not closed after Done closed")
+	}
 }

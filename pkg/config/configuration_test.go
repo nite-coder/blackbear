@@ -1125,3 +1125,255 @@ func TestConfig_ConcurrentProvidersAndScan(t *testing.T) {
 	writersWg.Wait()
 	readersWg.Wait()
 }
+
+func TestAddChangeListener_MultipleListenersAndRemove(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	cleanupProviders(t)
+	config.RemoveAllPrividers()
+
+	var mu sync.Mutex
+	var order []string
+	var legacyCalls, l1Calls, l2Calls atomic.Int64
+	eventDone := make(chan struct{}, 8)
+
+	config.OnChangedEvent(func() error {
+		mu.Lock()
+		order = append(order, "legacy")
+		mu.Unlock()
+		legacyCalls.Add(1)
+		eventDone <- struct{}{}
+		return nil
+	})
+	t.Cleanup(func() {
+		config.OnChangedEvent(nil)
+	})
+
+	removeNil := config.AddChangeListener(nil)
+	removeNil()
+	removeNil()
+
+	remove1 := config.AddChangeListener(func() error {
+		mu.Lock()
+		order = append(order, "l1")
+		mu.Unlock()
+		l1Calls.Add(1)
+		eventDone <- struct{}{}
+		return errors.New("listener 1 error")
+	})
+	t.Cleanup(remove1)
+
+	remove2 := config.AddChangeListener(func() error {
+		mu.Lock()
+		order = append(order, "l2")
+		mu.Unlock()
+		l2Calls.Add(1)
+		eventDone <- struct{}{}
+		return nil
+	})
+	t.Cleanup(remove2)
+
+	stub := newStubProvider(map[string]interface{}{"k": "v1"})
+	stop, done := config.AddProviderWithContext(context.Background(), stub)
+	defer func() {
+		stop()
+		waitDone(t, done)
+	}()
+
+	stub.ch <- true
+	for i := 0; i < 3; i++ {
+		select {
+		case <-eventDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for first round listeners")
+		}
+	}
+
+	assert.Equal(t, int64(1), legacyCalls.Load())
+	assert.Equal(t, int64(1), l1Calls.Load())
+	assert.Equal(t, int64(1), l2Calls.Load())
+
+	mu.Lock()
+	firstRound := append([]string(nil), order...)
+	order = nil
+	mu.Unlock()
+
+	l1Idx, l2Idx := -1, -1
+	for i, name := range firstRound {
+		if name == "l1" {
+			l1Idx = i
+		}
+		if name == "l2" {
+			l2Idx = i
+		}
+	}
+	require.NotEqual(t, -1, l1Idx)
+	require.NotEqual(t, -1, l2Idx)
+	assert.Less(t, l1Idx, l2Idx)
+
+	remove1()
+	remove1()
+
+	stub.ch <- true
+	for i := 0; i < 2; i++ {
+		select {
+		case <-eventDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for second round listeners")
+		}
+	}
+
+	assert.Equal(t, int64(2), legacyCalls.Load())
+	assert.Equal(t, int64(1), l1Calls.Load())
+	assert.Equal(t, int64(2), l2Calls.Load())
+
+	remove2()
+	stub.ch <- true
+	select {
+	case <-eventDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for third round legacy listener")
+	}
+
+	assert.Equal(t, int64(3), legacyCalls.Load())
+	assert.Equal(t, int64(1), l1Calls.Load())
+	assert.Equal(t, int64(2), l2Calls.Load())
+}
+
+func TestAddChangeListener_RemoveDoesNotStartAfterReturn(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	cleanupProviders(t)
+	config.RemoveAllPrividers()
+
+	for round := 0; round < 20; round++ {
+		entered1 := make(chan struct{})
+		allow1 := make(chan struct{})
+		l3Done := make(chan struct{})
+		var releaseOnce sync.Once
+		release := func() {
+			releaseOnce.Do(func() {
+				close(allow1)
+			})
+		}
+
+		var l2Calls atomic.Int64
+		var selfRemoveMu sync.Mutex
+		var remove1 func()
+
+		r1 := config.AddChangeListener(func() error {
+			selfRemoveMu.Lock()
+			fn := remove1
+			selfRemoveMu.Unlock()
+			fn()
+			close(entered1)
+			<-allow1
+			return nil
+		})
+		selfRemoveMu.Lock()
+		remove1 = r1
+		selfRemoveMu.Unlock()
+
+		remove2 := config.AddChangeListener(func() error {
+			l2Calls.Add(1)
+			return nil
+		})
+
+		remove3 := config.AddChangeListener(func() error {
+			close(l3Done)
+			return nil
+		})
+
+		stub := newStubProvider(map[string]interface{}{"k": "v1"})
+		stop, done := config.AddProviderWithContext(context.Background(), stub)
+
+		stub.ch <- true
+		select {
+		case <-entered1:
+		case <-time.After(2 * time.Second):
+			release()
+			remove2()
+			remove3()
+			stop()
+			waitDone(t, done)
+			t.Fatal("timed out waiting for listener 1")
+		}
+
+		removeReturned := make(chan struct{})
+		go func() {
+			remove2()
+			close(removeReturned)
+		}()
+		select {
+		case <-removeReturned:
+		case <-time.After(2 * time.Second):
+			release()
+			remove3()
+			stop()
+			waitDone(t, done)
+			t.Fatal("remove blocked on running listener")
+		}
+
+		release()
+		select {
+		case <-l3Done:
+		case <-time.After(2 * time.Second):
+			remove3()
+			stop()
+			waitDone(t, done)
+			t.Fatal("timed out waiting for listener 3")
+		}
+
+		assert.Equal(t, int64(0), l2Calls.Load())
+		remove3()
+		stop()
+		waitDone(t, done)
+	}
+}
+
+func TestAddChangeListener_ConcurrentRegisterRemoveAndNotify(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	cleanupProviders(t)
+	config.RemoveAllPrividers()
+
+	stub := &stubProvider{ch: make(chan bool, 128), m: map[string]interface{}{"k": "v1"}}
+	stop, done := config.AddProviderWithContext(context.Background(), stub)
+	defer func() {
+		stop()
+		waitDone(t, done)
+	}()
+
+	const workers = 4
+	const iterations = 100
+	var exceeded atomic.Bool
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < iterations; i++ {
+				var removed atomic.Bool
+				var afterRemove atomic.Int64
+				remove := config.AddChangeListener(func() error {
+					if removed.Load() {
+						afterRemove.Add(1)
+					}
+					return nil
+				})
+				select {
+				case stub.ch <- true:
+				default:
+				}
+				remove()
+				removed.Store(true)
+				select {
+				case stub.ch <- true:
+				default:
+				}
+				if afterRemove.Load() > 1 {
+					exceeded.Store(true)
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	assert.False(t, exceeded.Load())
+}
