@@ -24,5 +24,7 @@
 - 若被監看的目錄本身被刪除或底層 watcher 回報錯誤，會回報錯誤後結束本次監看（關閉 watcher、`NotifyChange()` 與 `Done()` channel），行程不結束；若刪目錄前檔案先被刪且已超過 `Debounce` 時間，會先多回報一次讀不到檔案的錯誤。要重新監看須建立新的 `FileProvider`。
 - `WatchOptions.Debounce` 為最後一次相符事件後的尾端去抖動等待時間，非正數時預設為 `DefaultWatchDebounce`（2 秒）。
 - 建立或加入監看失敗直接回傳 `error`；監看過程中的錯誤交由 `WatchOptions.Logger`（`*slog.Logger`）與 `WatchOptions.OnError` 回報，不使用標準函式庫的 `log` 套件結束行程或印出訊息。
-- 取消 `ctx` 或呼叫 `Watch` 回傳的 `stop()` 只取消而不等待，在任何 goroutine（含 `OnError` 回呼內）呼叫皆立即返回；回呼開始前會在鎖內確認尚未取消，因此 `stop()` 返回後不再開始任何新的 `OnError` 回呼。若要在回呼之外等待背景監看 goroutine 完全退出（包括 `NotifyChange()` 與 watcher 關閉），請等待 `p.Done()` channel 關閉。單一 `FileProvider` 實例僅支援一次 `Watch` 生命週期，執行中或停止後再次呼叫 `Watch` 會分別回傳錯誤。
+- 取消 `ctx` 或呼叫 `Watch` 回傳的 `stop()` 只取消而不等待，在任何 goroutine（含 `OnError` 回呼內）呼叫皆立即返回；`OnError`／`Logger` 回報前會在鎖內確認尚未取消並釋放鎖再執行。若某次回報已在 `stop()` 返回前通過鎖內檢查（每個監看實例至多一次），該次仍會執行，語意與 `time.Timer.Stop`、`context.AfterFunc` 相同。
+- `Watch` 的 `stop()` 只停止監看與產生新事件，不會擋住已經送進 `NotifyChange()` channel 的事件（已送進 `Configuration` 的事件需由 `config.AddProviderWithContext` 回傳的 `stop` 擋住）。
+- `p.Done()` 僅在 `Watch` 成功啟動的監看 goroutine 完全結束（包含 `NotifyChange()` 與 watcher 關閉）後關閉；若從未呼叫 `Watch` 或 `Watch` 啟動失敗回傳錯誤，則 `p.Done()` 不會關閉。若要在回呼之外確定監看已結束，請等待 `p.Done()`。單一 `FileProvider` 實例僅支援一次 `Watch` 生命週期，執行中或停止後再次呼叫 `Watch` 會分別回傳錯誤。
 - `WatchConfig()` 保留相容性，內部以 `context.Background()` 呼叫 `Watch`。

@@ -504,13 +504,13 @@ func TestAddProviderWithContext_ParentContextCancelStops(t *testing.T) {
 	assert.Equal(t, int64(1), count.Load())
 }
 
-func TestAddProviderWithContext_StopReturnsImmediatelyAndNoCallbackAfterStop(t *testing.T) {
+func TestAddProviderWithContext_StopWhileCallbackBlockedReturnsImmediatelyAndSkipsQueuedEvents(t *testing.T) {
 	defer goleak.VerifyNone(t)
 	cleanupProviders(t)
 	config.RemoveAllPrividers()
 
 	for round := 0; round < 20; round++ {
-		inCallback := make(chan struct{})
+		enteredCallback := make(chan struct{})
 		allowFinish := make(chan struct{})
 		var releaseOnce sync.Once
 		release := func() {
@@ -523,7 +523,7 @@ func TestAddProviderWithContext_StopReturnsImmediatelyAndNoCallbackAfterStop(t *
 		var calls atomic.Int64
 		config.OnChangedEvent(func() error {
 			if calls.Add(1) == 1 {
-				close(inCallback)
+				close(enteredCallback)
 				<-allowFinish
 			}
 			return nil
@@ -534,7 +534,7 @@ func TestAddProviderWithContext_StopReturnsImmediatelyAndNoCallbackAfterStop(t *
 
 		stub.ch <- true
 		select {
-		case <-inCallback:
+		case <-enteredCallback:
 		case <-time.After(2 * time.Second):
 			release()
 			t.Fatal("timed out waiting for callback entry")
@@ -556,12 +556,122 @@ func TestAddProviderWithContext_StopReturnsImmediatelyAndNoCallbackAfterStop(t *
 			t.Fatal("stop blocked on running callback")
 		}
 
+		select {
+		case <-done:
+			release()
+			t.Fatal("done closed while running callback was still blocked")
+		default:
+		}
+
 		release()
 		waitDone(t, done)
 		assert.Equal(t, int64(1), calls.Load())
 	}
 
 	config.OnChangedEvent(nil)
+}
+
+func TestAddProviderWithContext_AtMostOneCallbackStartsAfterStop(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	cleanupProviders(t)
+	config.RemoveAllPrividers()
+	t.Cleanup(func() {
+		config.OnChangedEvent(nil)
+	})
+
+	// Part A: blocked initial callback holds forward before stop(), then 100 events are queued
+	// after stop() returns before releasing forward to select.
+	for round := 0; round < 30; round++ {
+		enteredCallback := make(chan struct{})
+		allowFinish := make(chan struct{})
+		var releaseOnce sync.Once
+		release := func() {
+			releaseOnce.Do(func() {
+				close(allowFinish)
+			})
+		}
+		t.Cleanup(release)
+
+		var stopped atomic.Bool
+		var afterStopStarted atomic.Int64
+
+		config.OnChangedEvent(func() error {
+			if stopped.Load() {
+				afterStopStarted.Add(1)
+				return nil
+			}
+			select {
+			case <-enteredCallback:
+			default:
+				close(enteredCallback)
+				<-allowFinish
+			}
+			return nil
+		})
+
+		stub := &stubProvider{ch: make(chan bool, 128), m: map[string]interface{}{"k": "v1"}}
+		stop, done := config.AddProviderWithContext(context.Background(), stub)
+
+		stub.ch <- true
+		select {
+		case <-enteredCallback:
+		case <-time.After(2 * time.Second):
+			release()
+			t.Fatal("timed out waiting for initial callback entry")
+		}
+
+		stop()
+		stopped.Store(true)
+
+		for i := 0; i < 100; i++ {
+			stub.ch <- true
+		}
+
+		release()
+		waitDone(t, done)
+
+		atDone := afterStopStarted.Load()
+		assert.LessOrEqual(t, atDone, int64(1))
+		assert.Equal(t, atDone, afterStopStarted.Load())
+	}
+
+	// Part B: unblocked forward racing with stop(), then 100 events sent after stop() returns.
+	for round := 0; round < 30; round++ {
+		var stopped atomic.Bool
+		var afterStopStarted atomic.Int64
+		var totalStarted atomic.Int64
+
+		config.OnChangedEvent(func() error {
+			totalStarted.Add(1)
+			if stopped.Load() {
+				afterStopStarted.Add(1)
+			}
+			return nil
+		})
+
+		stub := &stubProvider{ch: make(chan bool, 128), m: map[string]interface{}{"k": "v1"}}
+		stop, done := config.AddProviderWithContext(context.Background(), stub)
+
+		stub.ch <- true
+		stop()
+		stopped.Store(true)
+
+		for i := 0; i < 100; i++ {
+			stub.ch <- true
+		}
+
+		waitDone(t, done)
+		atDone := afterStopStarted.Load()
+		totalAtDone := totalStarted.Load()
+		assert.LessOrEqual(t, atDone, int64(1))
+
+		select {
+		case stub.ch <- true:
+		default:
+		}
+		assert.Equal(t, atDone, afterStopStarted.Load())
+		assert.Equal(t, totalAtDone, totalStarted.Load())
+	}
 }
 
 func TestRemoveAllProviders_InsideCallbackDoesNotDeadlock(t *testing.T) {
@@ -780,7 +890,7 @@ func TestWaitProviders_WaitsUntilRunningCallbackExits(t *testing.T) {
 	cleanupProviders(t)
 	config.RemoveAllPrividers()
 
-	inCallback := make(chan struct{})
+	enteredCallback := make(chan struct{})
 	allowFinish := make(chan struct{})
 	var releaseOnce sync.Once
 	release := func() {
@@ -792,7 +902,7 @@ func TestWaitProviders_WaitsUntilRunningCallbackExits(t *testing.T) {
 
 	var finished atomic.Bool
 	config.OnChangedEvent(func() error {
-		close(inCallback)
+		close(enteredCallback)
 		<-allowFinish
 		finished.Store(true)
 		return nil
@@ -806,7 +916,7 @@ func TestWaitProviders_WaitsUntilRunningCallbackExits(t *testing.T) {
 	stub.ch <- true
 
 	select {
-	case <-inCallback:
+	case <-enteredCallback:
 	case <-time.After(2 * time.Second):
 		release()
 		t.Fatal("timed out waiting for callback")

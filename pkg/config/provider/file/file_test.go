@@ -1116,7 +1116,7 @@ func TestWatch_MutualStopInOnErrorDoesNotDeadlock(t *testing.T) {
 	waitDone(t, p2.Done())
 }
 
-func TestWatch_StopReturnsImmediatelyAndNoOnErrorAfterStop(t *testing.T) {
+func TestWatch_StopWhileOnErrorBlockedReturnsImmediatelyAndSkipsPendingErrors(t *testing.T) {
 	defer goleak.VerifyNone(t)
 
 	for round := 0; round < 20; round++ {
@@ -1129,7 +1129,7 @@ func TestWatch_StopReturnsImmediatelyAndNoOnErrorAfterStop(t *testing.T) {
 		p.AddPath(subDir)
 		require.NoError(t, p.Load())
 
-		inCallback := make(chan struct{})
+		enteredOnError := make(chan struct{})
 		allowFinish := make(chan struct{})
 		var releaseOnce sync.Once
 		release := func() {
@@ -1144,7 +1144,7 @@ func TestWatch_StopReturnsImmediatelyAndNoOnErrorAfterStop(t *testing.T) {
 			Debounce: 5 * time.Millisecond,
 			OnError: func(error) {
 				if errCalls.Add(1) == 1 {
-					close(inCallback)
+					close(enteredOnError)
 					<-allowFinish
 				}
 			},
@@ -1159,7 +1159,7 @@ func TestWatch_StopReturnsImmediatelyAndNoOnErrorAfterStop(t *testing.T) {
 		require.NoError(t, os.WriteFile(path, []byte("a: [broken\n"), 0o600))
 
 		select {
-		case <-inCallback:
+		case <-enteredOnError:
 		case <-time.After(3 * time.Second):
 			release()
 			t.Fatal("timed out waiting for OnError entry")
@@ -1178,6 +1178,13 @@ func TestWatch_StopReturnsImmediatelyAndNoOnErrorAfterStop(t *testing.T) {
 		case <-time.After(2 * time.Second):
 			release()
 			t.Fatal("stop blocked on running OnError")
+		}
+
+		select {
+		case <-p.Done():
+			release()
+			t.Fatal("Done closed while OnError was still blocked")
+		default:
 		}
 
 		release()
