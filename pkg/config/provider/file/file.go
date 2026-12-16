@@ -1,12 +1,13 @@
 package file
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -24,10 +25,35 @@ type ConfigType string
 const (
 	ConfigTypeYAML ConfigType = "yaml"
 	ConfigTypeJSON ConfigType = "json"
+
+	// DefaultWatchDebounce is the default trailing quiet period used by Watch.
+	DefaultWatchDebounce = 2 * time.Second
 )
+
+type watchState uint8
+
+const (
+	watchIdle watchState = iota
+	watchRunning
+	watchStopped
+)
+
+// WatchOptions configures FileProvider.Watch.
+type WatchOptions struct {
+	// Debounce is the trailing quiet period after the last matching event before reloading.
+	// Non-positive values default to DefaultWatchDebounce.
+	Debounce time.Duration
+	// Logger receives watch errors when non-nil.
+	Logger *slog.Logger
+	// OnError is called whenever a watcher or reload error occurs, if non-nil.
+	OnError func(error)
+}
 
 type FileProvider struct {
 	rwMutex           sync.RWMutex
+	loadMu            sync.Mutex
+	watchMu           sync.Mutex
+	eventMu           sync.Mutex
 	content           []byte
 	contentHash       string
 	configPath        string
@@ -37,6 +63,9 @@ type FileProvider struct {
 	cache             map[string]interface{}
 	lastFileUpdatedAt time.Time
 	eventChan         chan bool
+	eventClosed       bool
+	watchState        watchState
+	watchStop         func()
 }
 
 func New() *FileProvider {
@@ -50,6 +79,8 @@ func New() *FileProvider {
 }
 
 func (p *FileProvider) Content() string {
+	p.rwMutex.RLock()
+	defer p.rwMutex.RUnlock()
 	return string(p.content)
 }
 
@@ -60,11 +91,15 @@ func (p *FileProvider) NotifyChange() chan bool {
 
 // ConfigName return config file name.  The default config file name is "app.yml"
 func (p *FileProvider) ConfigName() string {
+	p.rwMutex.RLock()
+	defer p.rwMutex.RUnlock()
 	return p.configName
 }
 
 // SetConfigName set a config file name.  The default config file name is "app.yml"
 func (p *FileProvider) SetConfigName(configName string) {
+	p.rwMutex.Lock()
+	defer p.rwMutex.Unlock()
 	if len(p.configName) == 0 {
 		return
 	}
@@ -73,116 +108,168 @@ func (p *FileProvider) SetConfigName(configName string) {
 
 // ConfigType set the config encoding type.  Default is "YAML".  `YAML`, `JSON` are supported
 func (p *FileProvider) ConfigType() ConfigType {
+	p.rwMutex.RLock()
+	defer p.rwMutex.RUnlock()
 	return p.configType
 }
 
 // SetConfigType set the config encoding type.  Default is "YAML".  `YAML`, `JSON` are supported
 func (p *FileProvider) SetConfigType(configType ConfigType) {
+	p.rwMutex.Lock()
+	defer p.rwMutex.Unlock()
 	p.configType = configType
 }
 
 // AddPath adds a path to look for config file.  Please don't include filename. Directory only
 func (p *FileProvider) AddPath(path string) {
+	p.rwMutex.Lock()
+	defer p.rwMutex.Unlock()
 	p.paths = append(p.paths, path)
 }
 
 // Load initialize this package. It will load config into cache and get ready to work.  However,
 // if the config file was not found, `ErrFileNotFound` will be returned
 func (p *FileProvider) Load() error {
-	var err error
-	p.configPath, err = p.getConfigPath()
+	_, err := p.load()
+	return err
+}
+
+func (p *FileProvider) load() (bool, error) {
+	p.loadMu.Lock()
+	defer p.loadMu.Unlock()
+
+	configPath, err := p.getConfigPath()
 	if err != nil {
-		return err
+		return false, err
 	}
 
-	p.content, err = os.ReadFile(filepath.Clean(p.configPath))
+	rawContent, err := os.ReadFile(filepath.Clean(configPath))
 	if err != nil {
-		return fmt.Errorf("config: read file error: %w", err)
+		return false, fmt.Errorf("config: read file error: %w", err)
 	}
 
-	if len(p.contentHash) > 0 {
-		hasher := sha256.New()
-		hasher.Write(p.content)
-		newHash := base64.URLEncoding.EncodeToString(hasher.Sum(nil))
+	newHash := hashBytes(rawContent)
 
-		if p.contentHash == newHash {
-			return errors.New("content is the same")
-		}
+	p.rwMutex.RLock()
+	oldHash := p.contentHash
+	configType := p.configType
+	p.rwMutex.RUnlock()
 
+	if len(oldHash) > 0 && oldHash == newHash {
+		return false, nil
 	}
 
-	return p.decode()
+	newCache, err := decodeToMap(configType, rawContent)
+	if err != nil {
+		return false, err
+	}
+
+	p.rwMutex.Lock()
+	p.configPath = configPath
+	p.content = rawContent
+	p.contentHash = newHash
+	p.cache = newCache
+	p.lastFileUpdatedAt = time.Time{}
+	p.rwMutex.Unlock()
+
+	return true, nil
 }
 
 // LoadContent reads the content as config file
 func (p *FileProvider) LoadContent(content string) error {
-	content = strings.TrimSpace(content)
-	p.content = []byte(content)
+	p.loadMu.Lock()
+	defer p.loadMu.Unlock()
 
-	return p.decode()
-}
+	rawContent := []byte(strings.TrimSpace(content))
 
-func (p *FileProvider) decode() error {
-	p.rwMutex.Lock()
-	defer p.rwMutex.Unlock()
+	p.rwMutex.RLock()
+	configType := p.configType
+	p.rwMutex.RUnlock()
 
-	switch p.configType {
-	case ConfigTypeYAML:
-		err := yaml.Unmarshal(p.content, &p.cache)
-		if err != nil {
-			return fmt.Errorf("config: yaml unmarshal failed. err: %w", err)
-		}
-	case ConfigTypeJSON:
-		err := json.Unmarshal(p.content, &p.cache)
-		if err != nil {
-			return fmt.Errorf("config: json unmarshal failed. err: %w", err)
-		}
-	default:
-		return config.ErrConfigTypeNotSupport
+	newCache, err := decodeToMap(configType, rawContent)
+	if err != nil {
+		return err
 	}
 
+	p.rwMutex.Lock()
+	p.content = rawContent
+	p.contentHash = hashBytes(rawContent)
+	p.cache = newCache
 	p.lastFileUpdatedAt = time.Time{}
+	p.rwMutex.Unlock()
 
+	return nil
+}
+
+func hashBytes(data []byte) string {
 	hasher := sha256.New()
-	hasher.Write(p.content)
-	p.contentHash = base64.URLEncoding.EncodeToString(hasher.Sum(nil))
+	hasher.Write(data)
+	return base64.URLEncoding.EncodeToString(hasher.Sum(nil))
+}
+
+func decodeToMap(configType ConfigType, content []byte) (map[string]interface{}, error) {
+	newCache := map[string]interface{}{}
+	switch configType {
+	case ConfigTypeYAML:
+		if err := yaml.Unmarshal(content, &newCache); err != nil {
+			return nil, fmt.Errorf("config: yaml unmarshal failed. err: %w", err)
+		}
+	case ConfigTypeJSON:
+		if err := json.Unmarshal(content, &newCache); err != nil {
+			return nil, fmt.Errorf("config: json unmarshal failed. err: %w", err)
+		}
+	default:
+		return nil, config.ErrConfigTypeNotSupport
+	}
+
+	if newCache == nil {
+		newCache = map[string]interface{}{}
+	}
+	return newCache, nil
+}
+
+func (p *FileProvider) addDefaultPathsLocked() error {
+	wd, err := os.Getwd()
+	if err != nil {
+		return err
+	}
+
+	p.paths = append(p.paths, filepath.Join(wd, "config"), wd)
+
+	exePath, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	exeDir := filepath.Dir(exePath)
+	p.paths = append(p.paths, filepath.Join(exeDir, "config"), exeDir)
 	return nil
 }
 
 func (p *FileProvider) getConfigPath() (string, error) {
+	p.rwMutex.Lock()
 	if len(p.paths) == 0 {
-		path, err := os.Getwd()
-		if err != nil {
+		if err := p.addDefaultPathsLocked(); err != nil {
+			p.rwMutex.Unlock()
 			return "", err
 		}
-
-		p.AddPath(filepath.Join(path, "config"))
-		p.AddPath(path)
-
-		// load config file from executed file's sub config folder
-		path, err = os.Executable()
-		if err != nil {
-			return "", err
-		}
-		path = filepath.Dir(path)
-
-		p.AddPath(filepath.Join(path, "config"))
-		p.AddPath(path)
 	}
+	paths := append([]string(nil), p.paths...)
+	configName := p.configName
+	p.rwMutex.Unlock()
 
 	configPath := ""
-	for idx, path := range p.paths {
+	for idx, path := range paths {
 		if len(path) == 0 {
 			continue
 		}
 
-		configPath = filepath.Clean(filepath.Join(path, p.configName))
+		configPath = filepath.Clean(filepath.Join(path, configName))
 		_, err := os.Stat(configPath)
 
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
-				if (idx + 1) == len(p.paths) {
-					return "", fmt.Errorf("%w.  Directories are %v, ConfigName is %s", config.ErrFileNotFound, p.paths, p.configName)
+				if (idx + 1) == len(paths) {
+					return "", fmt.Errorf("%w.  Directories are %v, ConfigName is %s", config.ErrFileNotFound, paths, configName)
 				}
 
 				continue
@@ -191,10 +278,10 @@ func (p *FileProvider) getConfigPath() (string, error) {
 			return "", err
 		}
 
-		break
+		return configPath, nil
 	}
 
-	return configPath, nil
+	return "", fmt.Errorf("%w.  Directories are %v, ConfigName is %s", config.ErrFileNotFound, paths, configName)
 }
 
 func (p *FileProvider) Get(key string) (interface{}, error) {
@@ -267,94 +354,184 @@ func (p *FileProvider) Get(key string) (interface{}, error) {
 	return nil, config.ErrKeyNotFound
 }
 
-func (p *FileProvider) WatchConfig() error {
-	configPath, err := p.getConfigPath()
-	if err != nil {
-		return err
+// Watch watches the directory of the resolved config file and reloads it on matching changes
+// until ctx is canceled or the returned stop function is called. Calling stop waits for the
+// watcher goroutine to exit before returning.
+func (p *FileProvider) Watch(ctx context.Context, opts WatchOptions) (func(), error) {
+	if ctx == nil {
+		ctx = context.Background()
 	}
 
-	sw := sync.WaitGroup{}
-	sw.Add(1)
+	configPath, err := p.getConfigPath()
+	if err != nil {
+		return nil, err
+	}
 
-	go func() {
-		watcher, err := fsnotify.NewWatcher()
-		if err != nil {
-			log.Fatal(err)
-		}
-		defer watcher.Close()
+	p.watchMu.Lock()
+	defer p.watchMu.Unlock()
 
-		err = watcher.Add(configPath)
-		if err != nil {
-			log.Fatal(err)
-		}
+	if p.watchState != watchIdle {
+		return nil, errors.New("config: file watcher already started")
+	}
 
-		sw.Done()
-		isUpdate := false
-		ticker := time.NewTicker(2 * time.Second)
-		defer ticker.Stop()
+	watcher, err := fsnotify.NewWatcher()
+	if err != nil {
+		return nil, err
+	}
 
-		for {
-			select {
-			case event, ok := <-watcher.Events:
-				if !ok {
-					return
-				}
-				log.Println("watcher event:", event)
-				// 1. The Write, Create, and Rename events will be fired when saving the data, depending on the text editor you are using. For example, vi uses Rename
-				// 2. When a large amount of data is being saved, the Write event will be triggered multiple times. Hence, we utilize a ticker and the 'isUpdate' parameter here.
-				if event.Op&fsnotify.Write == fsnotify.Write ||
-					event.Op&fsnotify.Create == fsnotify.Create ||
-					event.Op&fsnotify.Rename == fsnotify.Rename {
-					isUpdate = true
-					log.Println("modified file:", event.Name)
-				} else if event.Op&fsnotify.Remove == fsnotify.Remove {
-					// Some editors will remove the path from the watch list when the event is triggered, so we need to re-add it
-					if fileExist(configPath) {
-						log.Printf("reread  file:%s ", configPath)
-						err := watcher.Add(configPath)
-						if err != nil {
-							log.Println("watcher error:", err)
-						}
-					}
-				}
+	watchDir := filepath.Dir(configPath)
+	if err := watcher.Add(watchDir); err != nil {
+		_ = watcher.Close()
+		return nil, err
+	}
 
-			case err, ok := <-watcher.Errors:
-				if !ok {
-					return
-				}
-				log.Println("watcher error:", err)
+	debounce := opts.Debounce
+	if debounce <= 0 {
+		debounce = DefaultWatchDebounce
+	}
 
-			case <-ticker.C:
-				if !isUpdate {
-					continue
-				}
-				isUpdate = false
+	watchCtx, cancel := context.WithCancel(ctx)
+	var wg sync.WaitGroup
+	wg.Add(1)
+	p.watchState = watchRunning
 
-				err := p.Load()
-				if err != nil {
-					log.Println("watcher error:", err)
-					continue
-				}
+	var stopOnce sync.Once
+	stop := func() {
+		stopOnce.Do(func() {
+			cancel()
+		})
+		wg.Wait()
+	}
+	p.watchStop = stop
 
-				p.eventChan <- true
-			}
+	go p.watchLoop(watchCtx, &wg, watcher, filepath.Base(configPath), debounce, opts)
+
+	return stop, nil
+}
+
+// WatchConfig starts watching the config file using a background context and default options.
+func (p *FileProvider) WatchConfig() error {
+	_, err := p.Watch(context.Background(), WatchOptions{})
+	return err
+}
+
+func (p *FileProvider) stop() {
+	p.watchMu.Lock()
+	fn := p.watchStop
+	p.watchMu.Unlock()
+	if fn != nil {
+		fn()
+	}
+}
+
+func (p *FileProvider) watchLoop(
+	ctx context.Context,
+	wg *sync.WaitGroup,
+	watcher *fsnotify.Watcher,
+	targetName string,
+	debounce time.Duration,
+	opts WatchOptions,
+) {
+	defer wg.Done()
+	defer func() {
+		p.watchMu.Lock()
+		p.watchState = watchStopped
+		p.watchMu.Unlock()
+		p.closeEventChan()
+		_ = watcher.Close()
+	}()
+
+	var timer *time.Timer
+	var timerC <-chan time.Time
+	defer func() {
+		if timer != nil {
+			stopAndDrainTimer(timer)
 		}
 	}()
 
-	sw.Wait()
-	return nil
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case event, ok := <-watcher.Events:
+			if !ok {
+				return
+			}
+			if !isWatchedEvent(event, targetName) {
+				continue
+			}
+			if timer == nil {
+				timer = time.NewTimer(debounce)
+			} else {
+				stopAndDrainTimer(timer)
+				timer.Reset(debounce)
+			}
+			timerC = timer.C
+		case err, ok := <-watcher.Errors:
+			if !ok {
+				return
+			}
+			reportWatchError(opts, err)
+		case <-timerC:
+			timerC = nil
+			changed, err := p.load()
+			if err != nil {
+				reportWatchError(opts, err)
+				continue
+			}
+			if changed {
+				p.emitChange(ctx)
+			}
+		}
+	}
 }
 
-func fileExist(file string) bool {
-	_, err := os.Stat(file)
-	if err != nil {
-		if os.IsExist(err) {
-			return true
+func stopAndDrainTimer(timer *time.Timer) {
+	if !timer.Stop() {
+		select {
+		case <-timer.C:
+		default:
 		}
-		if os.IsNotExist(err) {
-			return false
-		}
+	}
+}
+
+func isWatchedEvent(event fsnotify.Event, targetName string) bool {
+	if !event.Has(fsnotify.Write) && !event.Has(fsnotify.Create) && !event.Has(fsnotify.Rename) {
 		return false
 	}
-	return true
+	base := filepath.Base(event.Name)
+	return base == targetName || base == "..data"
+}
+
+func reportWatchError(opts WatchOptions, err error) {
+	if opts.Logger != nil {
+		opts.Logger.Error("config watch error", "error", err)
+	}
+	if opts.OnError != nil {
+		opts.OnError(err)
+	}
+}
+
+func (p *FileProvider) emitChange(ctx context.Context) {
+	p.eventMu.Lock()
+	defer p.eventMu.Unlock()
+
+	if p.eventClosed || ctx.Err() != nil {
+		return
+	}
+
+	select {
+	case p.eventChan <- true:
+	case <-ctx.Done():
+	default:
+	}
+}
+
+func (p *FileProvider) closeEventChan() {
+	p.eventMu.Lock()
+	if !p.eventClosed {
+		p.eventClosed = true
+		close(p.eventChan)
+	}
+	p.eventMu.Unlock()
 }

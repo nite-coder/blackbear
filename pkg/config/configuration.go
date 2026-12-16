@@ -1,9 +1,11 @@
 package config
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/mitchellh/mapstructure"
@@ -20,8 +22,53 @@ var (
 
 type ChangedEvent func() error
 
+type providerEntry struct {
+	provider   Provider
+	cancel     context.CancelFunc
+	wg         sync.WaitGroup
+	inCallback atomic.Bool
+	stopOnce   sync.Once
+}
+
+func (e *providerEntry) stop() {
+	e.stopOnce.Do(func() {
+		e.cancel()
+	})
+	if !e.inCallback.Load() {
+		e.wg.Wait()
+	}
+}
+
+func (e *providerEntry) invokeCallback(fn ChangedEvent) {
+	e.inCallback.Store(true)
+	defer e.inCallback.Store(false)
+	_ = fn()
+}
+
+func (e *providerEntry) forward(ctx context.Context, ch <-chan bool) {
+	defer e.wg.Done()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case _, ok := <-ch:
+			if !ok || ctx.Err() != nil {
+				return
+			}
+			cfg.rwMutex.RLock()
+			fn := cfg.changedEvent
+			cfg.rwMutex.RUnlock()
+			if fn != nil {
+				e.invokeCallback(fn)
+			}
+		}
+	}
+}
+
 type Configuration struct {
 	providers    []Provider
+	entries      []*providerEntry
 	rwMutex      sync.RWMutex
 	changedEvent ChangedEvent
 }
@@ -34,35 +81,70 @@ func new() *Configuration {
 	return c
 }
 
+// OnChangedEvent registers a callback invoked when any provider notifies a config change.
 func OnChangedEvent(event ChangedEvent) {
-	cfg.changedEvent = event
-}
-
-func AddProvider(provider Provider) {
 	cfg.rwMutex.Lock()
-	defer cfg.rwMutex.Unlock()
-
-	cfg.providers = append(cfg.providers, provider)
-
-	go func() {
-		for range provider.NotifyChange() {
-			if cfg.changedEvent != nil {
-				_ = cfg.changedEvent()
-			}
-		}
-	}()
+	cfg.changedEvent = event
+	cfg.rwMutex.Unlock()
 }
 
+// AddProvider registers a provider for config lookups and change notifications.
+func AddProvider(provider Provider) {
+	AddProviderWithContext(context.Background(), provider)
+}
+
+// AddProviderWithContext registers a provider and forwards its NotifyChange events until ctx is
+// canceled, the provider channel closes, or the returned stop function is called.
+func AddProviderWithContext(ctx context.Context, provider Provider) func() {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	stopCtx, cancel := context.WithCancel(ctx)
+	entry := &providerEntry{
+		provider: provider,
+		cancel:   cancel,
+	}
+
+	cfg.rwMutex.Lock()
+	next := make([]Provider, len(cfg.providers)+1)
+	copy(next, cfg.providers)
+	next[len(cfg.providers)] = provider
+	cfg.providers = next
+	cfg.entries = append(cfg.entries, entry)
+	cfg.rwMutex.Unlock()
+
+	if ch := provider.NotifyChange(); ch != nil {
+		entry.wg.Add(1)
+		go entry.forward(stopCtx, ch)
+	}
+
+	return entry.stop
+}
+
+// RemoveAllPrividers clears all registered providers and stops their forwarding goroutines.
 func RemoveAllPrividers() {
 	cfg.rwMutex.Lock()
-	defer cfg.rwMutex.Unlock()
-
+	entries := cfg.entries
 	cfg.providers = []Provider{}
+	cfg.entries = nil
+	cfg.rwMutex.Unlock()
+
+	for _, e := range entries {
+		e.stop()
+	}
+}
+
+func providersSnapshot() []Provider {
+	cfg.rwMutex.RLock()
+	providers := cfg.providers
+	cfg.rwMutex.RUnlock()
+	return providers
 }
 
 // String returns a string type value which has the key.
 func String(key string, defaultValue ...string) (string, error) {
-	for _, p := range cfg.providers {
+	for _, p := range providersSnapshot() {
 		val, err := p.Get(key)
 
 		if err != nil {
@@ -81,10 +163,7 @@ func String(key string, defaultValue ...string) (string, error) {
 
 // StringMap returns a map[string]interface{} type value which has the key.
 func StringMap(key string, defaultValue ...map[string]interface{}) (map[string]interface{}, error) {
-	cfg.rwMutex.RLock()
-	defer cfg.rwMutex.RUnlock()
-
-	for _, p := range cfg.providers {
+	for _, p := range providersSnapshot() {
 		val, err := p.Get(key)
 
 		if err != nil {
@@ -103,10 +182,7 @@ func StringMap(key string, defaultValue ...map[string]interface{}) (map[string]i
 
 // StringMapString returns a map[string]string type value which has the key.
 func StringMapString(key string, defaultValue ...map[string]string) (map[string]string, error) {
-	cfg.rwMutex.RLock()
-	defer cfg.rwMutex.RUnlock()
-
-	for _, p := range cfg.providers {
+	for _, p := range providersSnapshot() {
 		val, err := p.Get(key)
 
 		if err != nil {
@@ -125,7 +201,7 @@ func StringMapString(key string, defaultValue ...map[string]string) (map[string]
 
 // Int returns a int type value which has the key.
 func Int(key string, defaultValue ...int) (int, error) {
-	for _, p := range cfg.providers {
+	for _, p := range providersSnapshot() {
 		val, err := p.Get(key)
 
 		if err != nil {
@@ -144,7 +220,7 @@ func Int(key string, defaultValue ...int) (int, error) {
 
 // Int32 returns a int32 type value which has the key.
 func Int32(key string, defaultValue ...int32) (int32, error) {
-	for _, p := range cfg.providers {
+	for _, p := range providersSnapshot() {
 		val, err := p.Get(key)
 
 		if err != nil {
@@ -163,7 +239,7 @@ func Int32(key string, defaultValue ...int32) (int32, error) {
 
 // Int64 returns a int64 type value which has the key.
 func Int64(key string, defaultValue ...int64) (int64, error) {
-	for _, p := range cfg.providers {
+	for _, p := range providersSnapshot() {
 		val, err := p.Get(key)
 
 		if err != nil {
@@ -182,7 +258,7 @@ func Int64(key string, defaultValue ...int64) (int64, error) {
 
 // Float32 returns a float32 type value which has the key.
 func Float32(key string, defaultValue ...float32) (float32, error) {
-	for _, p := range cfg.providers {
+	for _, p := range providersSnapshot() {
 		val, err := p.Get(key)
 
 		if err != nil {
@@ -201,7 +277,7 @@ func Float32(key string, defaultValue ...float32) (float32, error) {
 
 // Float64 returns a float64 type value which has the key.
 func Float64(key string, defaultValue ...float64) (float64, error) {
-	for _, p := range cfg.providers {
+	for _, p := range providersSnapshot() {
 		val, err := p.Get(key)
 
 		if err != nil {
@@ -220,7 +296,7 @@ func Float64(key string, defaultValue ...float64) (float64, error) {
 
 // Bool returns a boolean type value which has the key.
 func Bool(key string, defaultValue ...bool) (bool, error) {
-	for _, p := range cfg.providers {
+	for _, p := range providersSnapshot() {
 		val, err := p.Get(key)
 
 		if err != nil {
@@ -239,7 +315,7 @@ func Bool(key string, defaultValue ...bool) (bool, error) {
 
 // StringSlice returns the value associated with the key as a slice of strings.
 func StringSlice(key string, defaultValue ...[]string) ([]string, error) {
-	for _, p := range cfg.providers {
+	for _, p := range providersSnapshot() {
 		val, err := p.Get(key)
 
 		if err != nil {
@@ -258,7 +334,7 @@ func StringSlice(key string, defaultValue ...[]string) ([]string, error) {
 
 // IntSlice returns the value associated with the key as a slice of int.
 func IntSlice(key string, defaultValue ...[]int) ([]int, error) {
-	for _, p := range cfg.providers {
+	for _, p := range providersSnapshot() {
 		val, err := p.Get(key)
 
 		if err != nil {
@@ -277,7 +353,7 @@ func IntSlice(key string, defaultValue ...[]int) ([]int, error) {
 
 // Float64Slice returns the value associated with the key as a slice of float.
 func Float64Slice(key string, defaultValue ...[]float64) ([]float64, error) {
-	for _, p := range cfg.providers {
+	for _, p := range providersSnapshot() {
 		val, err := p.Get(key)
 
 		if err != nil {
@@ -294,9 +370,9 @@ func Float64Slice(key string, defaultValue ...[]float64) ([]float64, error) {
 	return []float64{}, fmt.Errorf("%w, key: %s", ErrKeyNotFound, key)
 }
 
-// Bool returns a boolean type value which has the key.
+// Duration returns a time.Duration value which has the key.
 func Duration(key string, defaultValue ...time.Duration) (time.Duration, error) {
-	for _, p := range cfg.providers {
+	for _, p := range providersSnapshot() {
 		val, err := p.Get(key)
 
 		if err != nil {
@@ -317,21 +393,32 @@ func Duration(key string, defaultValue ...time.Duration) (time.Duration, error) 
 
 // Scan binds a value which has the key.
 func Scan(key string, value interface{}) error {
-	for _, p := range cfg.providers {
-		val, err := p.Get(key)
+	return scan(key, value, false)
+}
 
+// ScanStrict binds a value which has the key and returns an error if unknown keys are present.
+func ScanStrict(key string, value interface{}) error {
+	return scan(key, value, true)
+}
+
+func scan(key string, value interface{}, errorUnused bool) error {
+	for _, p := range providersSnapshot() {
+		val, err := p.Get(key)
 		if err != nil {
 			continue
 		}
 
-		decoder, _ := mapstructure.NewDecoder(&mapstructure.DecoderConfig{
+		decoder, err := mapstructure.NewDecoder(&mapstructure.DecoderConfig{
 			DecodeHook:       mapstructure.StringToTimeDurationHookFunc(),
 			WeaklyTypedInput: true,
+			ErrorUnused:      errorUnused,
 			Result:           value,
 		})
-
-		err = decoder.Decode(val)
 		if err != nil {
+			return err
+		}
+
+		if err = decoder.Decode(val); err != nil {
 			return err
 		}
 		return nil

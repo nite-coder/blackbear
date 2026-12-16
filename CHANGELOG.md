@@ -1,5 +1,11 @@
 # CHANGELOG
 
+## 2026-12-16
+
+- config: add `AddProviderWithContext` and `ScanStrict` (rejecting unknown keys); guard `changedEvent` and provider slices with locking; return `mapstructure.NewDecoder` errors in `Scan`/`ScanStrict`; avoid deadlock when `RemoveAllPrividers` is invoked inside `OnChangedEvent`
+- config/provider/file: add stoppable `Watch(ctx, WatchOptions)` watching parent directories (handling in-place writes, atomic renames, editor renames, and `..data` symlink swaps) with configurable trailing debounce (default 2s) and `slog.Logger`/`OnError` reporting without `log.Fatal`/`log.Println`; replace `cache`, `content`, and hash atomically on valid decode; treat unchanged content as a no-op (`nil`, no event)
+- lint: upgrade `.golangci.yml`, `.github/workflows/build.yml`, and `Makefile` `docker_lint` to `golangci-lint` v2 (`v2.13`), excluding v2-added rules not enabled by the v1.59 config (`gosec` `G115`/`G124`, `staticcheck` `ST1012`/`QF1012`)
+
 ## 2026-03-30
 
 - cache/v2: LRU cache supports generic key type

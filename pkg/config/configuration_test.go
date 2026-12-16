@@ -1,8 +1,11 @@
 package config_test
 
 import (
+	"context"
 	"errors"
 	"os"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -11,7 +14,12 @@ import (
 	"github.com/nite-coder/blackbear/pkg/config/provider/file"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/goleak"
 )
+
+func TestMain(m *testing.M) {
+	goleak.VerifyTestMain(m)
+}
 
 var (
 	yamlContent = `
@@ -92,6 +100,7 @@ func TestNoProvider(t *testing.T) {
 }
 
 func TestAddProviders(t *testing.T) {
+	t.Cleanup(config.RemoveAllPrividers)
 	config.RemoveAllPrividers()
 
 	envProvider := env.New()
@@ -120,6 +129,7 @@ func TestAddProviders(t *testing.T) {
 }
 
 func TestConverterType(t *testing.T) {
+	t.Cleanup(config.RemoveAllPrividers)
 	config.RemoveAllPrividers()
 
 	fileProvder := file.New()
@@ -207,6 +217,7 @@ func TestConverterType(t *testing.T) {
 }
 
 func TestScan(t *testing.T) {
+	t.Cleanup(config.RemoveAllPrividers)
 	config.RemoveAllPrividers()
 
 	fileProvder := file.New()
@@ -248,4 +259,301 @@ func TestScan(t *testing.T) {
 	assert.Equal(t, "console", root.Logs[0].Type)
 	assert.Equal(t, "debug", root.Logs[0].MinLevel)
 	assert.Equal(t, "name1", root.Datasource[0])
+}
+
+func TestScan_InvalidTargetReturnsError(t *testing.T) {
+	t.Cleanup(config.RemoveAllPrividers)
+	config.RemoveAllPrividers()
+
+	fileProvider := file.New()
+	require.NoError(t, fileProvider.LoadContent("web:\n  port: 10080\n"))
+	config.AddProvider(fileProvider)
+
+	var notPtr Web
+	err := config.Scan("web", notPtr)
+	require.Error(t, err)
+}
+
+type strictSmall struct {
+	A int `mapstructure:"a"`
+}
+
+type strictNested struct {
+	Web Web `mapstructure:"web"`
+}
+
+type stubProvider struct {
+	ch chan bool
+	mu sync.RWMutex
+	m  map[string]interface{}
+}
+
+func newStubProvider(m map[string]interface{}) *stubProvider {
+	return &stubProvider{
+		ch: make(chan bool, 1),
+		m:  m,
+	}
+}
+
+func (s *stubProvider) NotifyChange() chan bool {
+	return s.ch
+}
+
+func (s *stubProvider) Get(key string) (interface{}, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	if key == "" {
+		return s.m, nil
+	}
+
+	val, ok := s.m[key]
+	if !ok {
+		return nil, config.ErrKeyNotFound
+	}
+	return val, nil
+}
+
+func (s *stubProvider) set(m map[string]interface{}) {
+	s.mu.Lock()
+	s.m = m
+	s.mu.Unlock()
+}
+
+func TestScanStrict_RejectsUnknownKeys(t *testing.T) {
+	t.Cleanup(config.RemoveAllPrividers)
+
+	tests := []struct {
+		name        string
+		yaml        string
+		key         string
+		target      func() interface{}
+		wantErr     bool
+		wantContain string
+	}{
+		{
+			name: "top-level unknown key returns error with key name",
+			yaml: "x:\n  a: 1\n  typo: 2\n",
+			key:  "x",
+			target: func() interface{} {
+				return &strictSmall{}
+			},
+			wantErr:     true,
+			wantContain: "typo",
+		},
+		{
+			name: "nested unknown key returns error with key name",
+			yaml: "root:\n  web:\n    port: 8080\n    extra_field: true\n",
+			key:  "root",
+			target: func() interface{} {
+				return &strictNested{}
+			},
+			wantErr:     true,
+			wantContain: "extra_field",
+		},
+		{
+			name: "valid keys succeed",
+			yaml: "x:\n  a: 42\n",
+			key:  "x",
+			target: func() interface{} {
+				return &strictSmall{}
+			},
+			wantErr: false,
+		},
+		{
+			name: "missing key returns ErrKeyNotFound",
+			yaml: "x:\n  a: 1\n",
+			key:  "missing",
+			target: func() interface{} {
+				return &strictSmall{}
+			},
+			wantErr:     true,
+			wantContain: config.ErrKeyNotFound.Error(),
+		},
+		{
+			name: "non-pointer target returns decoder error without panic",
+			yaml: "x:\n  a: 1\n",
+			key:  "x",
+			target: func() interface{} {
+				return strictSmall{}
+			},
+			wantErr: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			config.RemoveAllPrividers()
+
+			fp := file.New()
+			require.NoError(t, fp.LoadContent(tt.yaml))
+			config.AddProvider(fp)
+
+			err := config.ScanStrict(tt.key, tt.target())
+			if tt.wantErr {
+				require.Error(t, err)
+				if tt.wantContain != "" {
+					assert.Contains(t, err.Error(), tt.wantContain)
+				}
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+}
+
+func TestAddProviderWithContext_StopAndRemoveAll(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	t.Cleanup(config.RemoveAllPrividers)
+	config.RemoveAllPrividers()
+
+	var count atomic.Int64
+	changed := make(chan struct{}, 4)
+	config.OnChangedEvent(func() error {
+		count.Add(1)
+		changed <- struct{}{}
+		return nil
+	})
+	t.Cleanup(func() {
+		config.OnChangedEvent(nil)
+	})
+
+	envStop := config.AddProviderWithContext(context.Background(), env.New())
+	defer envStop()
+
+	stub := newStubProvider(map[string]interface{}{"k": "v1"})
+	ctx, cancel := context.WithCancel(context.Background())
+	stop := config.AddProviderWithContext(ctx, stub)
+
+	stub.ch <- true
+	select {
+	case <-changed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for change event")
+	}
+	assert.Equal(t, int64(1), count.Load())
+
+	cancel()
+	stop()
+
+	select {
+	case stub.ch <- true:
+	default:
+	}
+
+	assert.Never(t, func() bool {
+		return count.Load() > 1
+	}, 50*time.Millisecond, 5*time.Millisecond)
+
+	stub2 := newStubProvider(map[string]interface{}{"k": "v2"})
+	config.AddProvider(stub2)
+	config.RemoveAllPrividers()
+}
+
+func TestRemoveAllProviders_InsideCallbackDoesNotDeadlock(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	t.Cleanup(config.RemoveAllPrividers)
+	config.RemoveAllPrividers()
+
+	stub := newStubProvider(map[string]interface{}{"k": "v1"})
+	done := make(chan struct{})
+	var calls atomic.Int64
+
+	config.OnChangedEvent(func() error {
+		calls.Add(1)
+		config.RemoveAllPrividers()
+		close(done)
+		return nil
+	})
+	t.Cleanup(func() {
+		config.OnChangedEvent(nil)
+	})
+
+	config.AddProvider(stub)
+	stub.ch <- true
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("RemoveAllPrividers inside OnChangedEvent deadlocked")
+	}
+
+	select {
+	case stub.ch <- true:
+	default:
+	}
+
+	assert.Never(t, func() bool {
+		return calls.Load() > 1
+	}, 50*time.Millisecond, 5*time.Millisecond)
+}
+
+func TestConfig_ConcurrentProvidersAndScan(t *testing.T) {
+	t.Cleanup(config.RemoveAllPrividers)
+	t.Cleanup(func() {
+		config.OnChangedEvent(nil)
+	})
+	config.RemoveAllPrividers()
+
+	stub := newStubProvider(map[string]interface{}{
+		"web": map[string]interface{}{"port": 10080, "ping": true},
+		"env": "prod",
+	})
+	stop := config.AddProviderWithContext(context.Background(), stub)
+	defer stop()
+
+	stopCh := make(chan struct{})
+	var wg sync.WaitGroup
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-stopCh:
+				return
+			default:
+				config.OnChangedEvent(func() error {
+					_, _ = config.String("env")
+					return nil
+				})
+				extra := newStubProvider(map[string]interface{}{"extra": "1"})
+				stopExtra := config.AddProviderWithContext(context.Background(), extra)
+				stopExtra()
+				stub.set(map[string]interface{}{
+					"web": map[string]interface{}{"port": 10081, "ping": false},
+					"env": "staging",
+				})
+				select {
+				case stub.ch <- true:
+				default:
+				}
+			}
+		}
+	}()
+
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stopCh:
+					return
+				default:
+					_, _ = config.String("env")
+					_, _ = config.StringMap("web")
+					var w Web
+					_ = config.Scan("web", &w)
+					_ = config.ScanStrict("web", &w)
+				}
+			}
+		}()
+	}
+
+	timer := time.NewTimer(150 * time.Millisecond)
+	defer timer.Stop()
+	<-timer.C
+	close(stopCh)
+	wg.Wait()
 }

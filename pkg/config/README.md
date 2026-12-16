@@ -1,56 +1,67 @@
 # 配置管理
 
 ## 介紹
-用來管理系統配置，目前支援 `環境變數`, `文件檔案` 等模組， 執行順序依照加入模組的先後
+用來管理系統配置，目前支援 `環境變數`, `文件檔案` 等模組，執行順序依照加入模組的先後。
 
 * 環境變數: 讀取環境變數
-* 文件檔案: 讀取檔案內容，支援 `YAML`, `JSON` 等格式
+* 文件檔案: 讀取檔案內容與監看變更，支援 `YAML`, `JSON` 等格式
 
 ## 使用方式
 
-範例配置文件 (app.yml)
+範例配置文件 (`app.yml`)
 ```yml
-app_id: blackbear
+app:
+  id: blackbear
 web:
   port: 10080
   ping: true
 ```
 
-1. 設定 `文件檔案` 模組
-```Go
-    fileProvder := file.New()
-    fileProvder.SetConfigName("config.yml") // 手動修改為讀取 config.yml, 預設讀取 app.yml 檔名
-    fileProvder.SetConfigType("yaml") // 如果檔案沒有附檔名需要設定，支援 yaml
-    err := fileProvder.Load() // 如果目錄下都找不到配置檔，ErrFileNotFound 會被回傳
-    if err != nil {
-        return err
-    }
+1. 設定 `文件檔案` 模組與讀取配置內容
+```go
+fileProvider := file.New()
+fileProvider.SetConfigName("config.yml") // 手動修改為讀取 config.yml，預設讀取 app.yml
+fileProvider.SetConfigType("yaml")       // 若檔案無副檔名可指定 yaml 或 json
+if err := fileProvider.Load(); err != nil {
+    return err
+}
 
-    config.AddProvider(fileProvider)
+stopAdd := config.AddProviderWithContext(ctx, fileProvider)
+defer stopAdd()
+
+appID, err := config.String("app.id")
+port, err := config.Int32("web.port", 10080)
 ```
 
-1. 讀取配置內容
-```Go
-    fileProvder := file.New()
-    err := fileProvder.Load()
-    if err != nil {
-        return err
-    }
-    config.AddProvider(fileProvider)
-    appID, err := config.String("app.id") // case casesentive
-    fmt.Print(appID) // print: blackbear
+2. 結構綁定（`Scan` 與 `ScanStrict`）
+```go
+type WebConfig struct {
+    Port int  `mapstructure:"port"`
+    Ping bool `mapstructure:"ping"`
+}
 
-    port, err := config.Int32("web.port", 10080) // 設定預設值，如果 "web.port" 這個 key 找不到, 就會回傳 "10080"
-    fmt.Print(port) // print: 10080
+var web WebConfig
+err := config.Scan("web", &web)       // 忽略未知鍵
+err = config.ScanStrict("web", &web) // 若設定檔出現未定義的鍵則回傳錯誤
 ```
 
+3. 監看檔案變更並可停止
+```go
+config.OnChangedEvent(func() error {
+    // 重新讀取設定
+    return nil
+})
 
+stopWatch, err := fileProvider.Watch(ctx, file.WatchOptions{
+    Debounce: 2 * time.Second, // 預設值為 file.DefaultWatchDebounce (2s)
+    Logger:   slog.Default(),
+    OnError:  func(err error) { /* 處理重讀或監看錯誤 */ },
+})
+if err != nil {
+    return err
+}
+defer stopWatch()
+```
 
 ## 更新檢查
-目前是採用緩存機制，如果已經有內容被讀入就會被緩存已提升後續的效能
-
-## RoadMap
-1. File Watch
-1. 配置檔的繼承模式
-1. integrate remote config system
-
+`file.FileProvider` 採用快取與內容雜湊機制：內容相同時重讀不回傳錯誤也不觸發變更通知；僅在解碼成功時原子替換整份設定與原始內容。

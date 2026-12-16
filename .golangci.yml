@@ -1,8 +1,40 @@
+version: "2"
 linters:
   enable:
-    - gosec
-    - misspell
-    - sqlclosecheck
     - errorlint
     - exhaustive
     - gocritic
+    - gosec
+    - misspell
+    - sqlclosecheck
+  exclusions:
+    generated: lax
+    presets:
+      - comments
+      - common-false-positives
+      - legacy
+      - std-error-handling
+    rules:
+      - linters:
+          - gosec
+        text: 'G115:' # not run by the v1.59 config; enabling it is a separate change
+      - linters:
+          - gosec
+        text: 'G124:' # not run by the v1.59 config; enabling it is a separate change
+      - linters:
+          - staticcheck
+        text: 'ST1012:' # not run by the v1.59 config; enabling it is a separate change
+      - linters:
+          - staticcheck
+        text: 'QF1012:' # not run by the v1.59 config; enabling it is a separate change
+    paths:
+      - third_party$
+      - builtin$
+      - examples$
+formatters:
+  exclusions:
+    generated: lax
+    paths:
+      - third_party$
+      - builtin$
+      - examples$
