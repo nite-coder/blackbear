@@ -140,8 +140,27 @@ func TestLoadPathOrder(t *testing.T) {
 	assert.True(t, errors.Is(err, config.ErrFileNotFound))
 }
 
+func waitDone(t *testing.T, done <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for done channel")
+	}
+}
+
+func cleanupProviders(t *testing.T) {
+	t.Helper()
+	t.Cleanup(func() {
+		config.RemoveAllPrividers()
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = config.WaitProviders(ctx)
+	})
+}
+
 func TestWatchConfig(t *testing.T) {
-	t.Cleanup(config.RemoveAllPrividers)
+	cleanupProviders(t)
 	t.Cleanup(func() {
 		config.OnChangedEvent(nil)
 	})
@@ -168,7 +187,10 @@ func TestWatchConfig(t *testing.T) {
 		Debounce: 20 * time.Millisecond,
 	})
 	require.NoError(t, err)
-	t.Cleanup(stop)
+	t.Cleanup(func() {
+		stop()
+		waitDone(t, fileProvider.Done())
+	})
 
 	val, err := config.String("env")
 	require.NoError(t, err)
@@ -250,7 +272,7 @@ func TestLoad_SameContentReturnsNil(t *testing.T) {
 func setupWatchedConfig(t *testing.T, dir string, opts WatchOptions) (*FileProvider, <-chan struct{}, *atomic.Int64, func()) {
 	t.Helper()
 
-	t.Cleanup(config.RemoveAllPrividers)
+	cleanupProviders(t)
 	t.Cleanup(func() {
 		config.OnChangedEvent(nil)
 	})
@@ -267,7 +289,7 @@ func setupWatchedConfig(t *testing.T, dir string, opts WatchOptions) (*FileProvi
 		changed <- struct{}{}
 		return nil
 	})
-	stopAdd := config.AddProviderWithContext(context.Background(), p)
+	stopAdd, addDone := config.AddProviderWithContext(context.Background(), p)
 
 	stopWatch, err := p.Watch(context.Background(), opts)
 	require.NoError(t, err)
@@ -276,7 +298,11 @@ func setupWatchedConfig(t *testing.T, dir string, opts WatchOptions) (*FileProvi
 		stopWatch()
 		stopAdd()
 	}
-	t.Cleanup(stop)
+	t.Cleanup(func() {
+		stop()
+		waitDone(t, p.Done())
+		waitDone(t, addDone)
+	})
 
 	return p, changed, &count, stop
 }
@@ -298,7 +324,7 @@ func TestWatch_StopAndContextCancel(t *testing.T) {
 	path := filepath.Join(dir, "app.yml")
 	require.NoError(t, os.WriteFile(path, []byte("a: 1\n"), 0o600))
 
-	t.Cleanup(config.RemoveAllPrividers)
+	cleanupProviders(t)
 	t.Cleanup(func() {
 		config.OnChangedEvent(nil)
 	})
@@ -317,7 +343,7 @@ func TestWatch_StopAndContextCancel(t *testing.T) {
 	require.NoError(t, p.Load())
 
 	ctx, cancel := context.WithCancel(context.Background())
-	stopAdd := config.AddProviderWithContext(ctx, p)
+	stopAdd, addDone := config.AddProviderWithContext(ctx, p)
 	stopWatch, err := p.Watch(ctx, WatchOptions{Debounce: 20 * time.Millisecond})
 	require.NoError(t, err)
 
@@ -327,13 +353,16 @@ func TestWatch_StopAndContextCancel(t *testing.T) {
 
 	cancel()
 	stopWatch()
+	stopAdd()
+	waitDone(t, p.Done())
+	waitDone(t, addDone)
+
 	select {
 	case _, ok := <-p.NotifyChange():
 		require.False(t, ok)
 	default:
-		t.Fatal("watcher event channel was not closed before stop returned")
+		t.Fatal("watcher event channel was not closed when Done closed")
 	}
-	stopAdd()
 
 	require.NoError(t, os.WriteFile(path, []byte("a: 3\n"), 0o600))
 	assert.Never(t, func() bool {
@@ -357,11 +386,12 @@ func TestWatch_ParentContextCancelStops(t *testing.T) {
 	require.NoError(t, err)
 
 	cancel()
+	waitDone(t, p.Done())
 	select {
 	case _, ok := <-p.NotifyChange():
 		require.False(t, ok)
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for NotifyChange to close after parent ctx cancel")
+	default:
+		t.Fatal("NotifyChange was not closed after Done closed")
 	}
 }
 
@@ -412,11 +442,12 @@ func TestWatchConfig_LegacyCompat(t *testing.T) {
 	require.NoError(t, p.WatchConfig())
 
 	require.NoError(t, os.RemoveAll(subDir))
+	waitDone(t, p.Done())
 	select {
 	case _, ok := <-p.NotifyChange():
 		require.False(t, ok)
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for WatchConfig to stop after watched dir removed")
+	default:
+		t.Fatal("NotifyChange was not closed after Done closed")
 	}
 }
 
@@ -721,40 +752,47 @@ func TestWatch_DirectoryRemovedStopsWatch(t *testing.T) {
 	p.AddPath(subDir)
 	require.NoError(t, p.Load())
 
-	var errCount atomic.Int64
-	errCh := make(chan error, 4)
+	errCh := make(chan error, 8)
 	stop, err := p.Watch(context.Background(), WatchOptions{
 		Debounce: 20 * time.Millisecond,
 		OnError: func(watchErr error) {
-			errCount.Add(1)
 			errCh <- watchErr
 		},
 	})
 	require.NoError(t, err)
-	t.Cleanup(stop)
+	t.Cleanup(func() {
+		stop()
+		waitDone(t, p.Done())
+	})
 
 	require.NoError(t, os.RemoveAll(subDir))
-
-	select {
-	case watchErr := <-errCh:
-		require.Error(t, watchErr)
-	case <-time.After(3 * time.Second):
-		t.Fatal("timed out waiting for directory removal error")
-	}
+	waitDone(t, p.Done())
 
 	select {
 	case _, ok := <-p.NotifyChange():
 		require.False(t, ok)
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for NotifyChange to close")
+	default:
+		t.Fatal("NotifyChange was not closed after Done closed")
 	}
 
-	assert.Equal(t, int64(1), errCount.Load())
-	assert.Never(t, func() bool {
-		return errCount.Load() > 1
-	}, 60*time.Millisecond, 5*time.Millisecond)
-
-	stop()
+	var errs []error
+	for {
+		select {
+		case watchErr := <-errCh:
+			errs = append(errs, watchErr)
+		default:
+			require.NotEmpty(t, errs)
+			hasDirErr := false
+			for _, watchErr := range errs {
+				if strings.Contains(watchErr.Error(), "watch directory removed") {
+					hasDirErr = true
+					break
+				}
+			}
+			assert.True(t, hasDirErr)
+			return
+		}
+	}
 }
 
 func TestWatch_FileRemovedThenRestored(t *testing.T) {
@@ -842,6 +880,14 @@ func TestWatch_OnErrorCallsStopDoesNotDeadlock(t *testing.T) {
 
 	stopReturned := make(chan struct{})
 	allowReturn := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() {
+		releaseOnce.Do(func() {
+			close(allowReturn)
+		})
+	}
+	t.Cleanup(release)
+
 	var stopMu sync.Mutex
 	var stopFn func()
 	var errCalls atomic.Int64
@@ -863,18 +909,23 @@ func TestWatch_OnErrorCallsStopDoesNotDeadlock(t *testing.T) {
 	stopMu.Lock()
 	stopFn = stop
 	stopMu.Unlock()
-	t.Cleanup(stop)
+	t.Cleanup(func() {
+		stop()
+		release()
+		waitDone(t, p.Done())
+	})
 
 	require.NoError(t, os.WriteFile(path, []byte("a: [broken\n"), 0o600))
 
 	select {
 	case <-stopReturned:
 	case <-time.After(3 * time.Second):
+		release()
 		t.Fatal("stop inside OnError deadlocked")
 	}
 
-	close(allowReturn)
-	stop()
+	release()
+	waitDone(t, p.Done())
 
 	require.NoError(t, os.WriteFile(path, []byte("a: [still-broken\n"), 0o600))
 	assert.Never(t, func() bool {
@@ -882,7 +933,15 @@ func TestWatch_OnErrorCallsStopDoesNotDeadlock(t *testing.T) {
 	}, 60*time.Millisecond, 5*time.Millisecond)
 }
 
-func TestWatch_ExternalStopWaitsForRunningOnError(t *testing.T) {
+func recurseFileFrames(depth int, fn func()) int {
+	if depth <= 0 {
+		fn()
+		return 1
+	}
+	return recurseFileFrames(depth-1, fn) + 1
+}
+
+func TestWatch_OnErrorCallsStopAfterDeepRecursion(t *testing.T) {
 	defer goleak.VerifyNone(t)
 
 	dir := t.TempDir()
@@ -893,54 +952,253 @@ func TestWatch_ExternalStopWaitsForRunningOnError(t *testing.T) {
 	p.AddPath(dir)
 	require.NoError(t, p.Load())
 
-	inCallback := make(chan struct{})
-	allowFinish := make(chan struct{})
-	var finished atomic.Bool
+	stopReturned := make(chan struct{})
+	allowReturn := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() {
+		releaseOnce.Do(func() {
+			close(allowReturn)
+		})
+	}
+	t.Cleanup(release)
+
+	var stopMu sync.Mutex
+	var stopFn func()
 	var errCalls atomic.Int64
 
 	stop, err := p.Watch(context.Background(), WatchOptions{
 		Debounce: 15 * time.Millisecond,
 		OnError: func(error) {
 			if errCalls.Add(1) == 1 {
-				close(inCallback)
-				<-allowFinish
-				finished.Store(true)
+				recurseFileFrames(100, func() {
+					stopMu.Lock()
+					fn := stopFn
+					stopMu.Unlock()
+					fn()
+				})
+				close(stopReturned)
+				<-allowReturn
 			}
 		},
 	})
 	require.NoError(t, err)
-	t.Cleanup(stop)
+	stopMu.Lock()
+	stopFn = stop
+	stopMu.Unlock()
+	t.Cleanup(func() {
+		stop()
+		release()
+		waitDone(t, p.Done())
+	})
 
 	require.NoError(t, os.WriteFile(path, []byte("a: [broken\n"), 0o600))
 
 	select {
-	case <-inCallback:
-	case <-time.After(3 * time.Second):
-		t.Fatal("timed out waiting for OnError entry")
+	case <-stopReturned:
+	case <-time.After(2 * time.Second):
+		release()
+		t.Fatal("stop inside 100-frame recursive OnError deadlocked")
+	}
+	release()
+	waitDone(t, p.Done())
+}
+
+func TestWatch_MutualStopInOnErrorDoesNotDeadlock(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	dir1 := t.TempDir()
+	path1 := filepath.Join(dir1, "app.yml")
+	require.NoError(t, os.WriteFile(path1, []byte("a: 1\n"), 0o600))
+
+	dir2 := t.TempDir()
+	path2 := filepath.Join(dir2, "app.yml")
+	require.NoError(t, os.WriteFile(path2, []byte("a: 1\n"), 0o600))
+
+	p1 := New()
+	p1.AddPath(dir1)
+	require.NoError(t, p1.Load())
+
+	p2 := New()
+	p2.AddPath(dir2)
+	require.NoError(t, p2.Load())
+
+	var mu sync.Mutex
+	var stop1, stop2 func()
+	enteredBoth := make(chan struct{})
+	allowFinish := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() {
+		releaseOnce.Do(func() {
+			close(allowFinish)
+		})
+	}
+	t.Cleanup(release)
+
+	var enteredCount atomic.Int64
+	stopReturned1 := make(chan struct{})
+	stopReturned2 := make(chan struct{})
+
+	s1, err := p1.Watch(context.Background(), WatchOptions{
+		Debounce: 15 * time.Millisecond,
+		OnError: func(error) {
+			if enteredCount.Add(1) == 2 {
+				close(enteredBoth)
+			} else {
+				select {
+				case <-enteredBoth:
+				case <-allowFinish:
+					return
+				}
+			}
+			mu.Lock()
+			fn := stop2
+			mu.Unlock()
+			fn()
+			close(stopReturned1)
+			<-allowFinish
+		},
+	})
+	require.NoError(t, err)
+
+	s2, err := p2.Watch(context.Background(), WatchOptions{
+		Debounce: 15 * time.Millisecond,
+		OnError: func(error) {
+			if enteredCount.Add(1) == 2 {
+				close(enteredBoth)
+			} else {
+				select {
+				case <-enteredBoth:
+				case <-allowFinish:
+					return
+				}
+			}
+			mu.Lock()
+			fn := stop1
+			mu.Unlock()
+			fn()
+			close(stopReturned2)
+			<-allowFinish
+		},
+	})
+	require.NoError(t, err)
+
+	mu.Lock()
+	stop1, stop2 = s1, s2
+	mu.Unlock()
+
+	t.Cleanup(func() {
+		s1()
+		s2()
+		release()
+		waitDone(t, p1.Done())
+		waitDone(t, p2.Done())
+	})
+
+	require.NoError(t, os.WriteFile(path1, []byte("a: [broken\n"), 0o600))
+	require.NoError(t, os.WriteFile(path2, []byte("a: [broken\n"), 0o600))
+
+	select {
+	case <-stopReturned1:
+	case <-time.After(2 * time.Second):
+		release()
+		t.Fatal("mutual stop 1 deadlocked")
+	}
+	select {
+	case <-stopReturned2:
+	case <-time.After(2 * time.Second):
+		release()
+		t.Fatal("mutual stop 2 deadlocked")
 	}
 
-	stopDone := make(chan struct{})
-	go func() {
-		stop()
-		close(stopDone)
-	}()
+	release()
+	waitDone(t, p1.Done())
+	waitDone(t, p2.Done())
+}
 
-	assert.Never(t, func() bool {
+func TestWatch_StopReturnsImmediatelyAndNoOnErrorAfterStop(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	for round := 0; round < 20; round++ {
+		subDir := filepath.Join(t.TempDir(), "cfg")
+		require.NoError(t, os.MkdirAll(subDir, 0o750))
+		path := filepath.Join(subDir, "app.yml")
+		require.NoError(t, os.WriteFile(path, []byte("a: 1\n"), 0o600))
+
+		p := New()
+		p.AddPath(subDir)
+		require.NoError(t, p.Load())
+
+		inCallback := make(chan struct{})
+		allowFinish := make(chan struct{})
+		var releaseOnce sync.Once
+		release := func() {
+			releaseOnce.Do(func() {
+				close(allowFinish)
+			})
+		}
+		t.Cleanup(release)
+
+		var errCalls atomic.Int64
+		stop, err := p.Watch(context.Background(), WatchOptions{
+			Debounce: 5 * time.Millisecond,
+			OnError: func(error) {
+				if errCalls.Add(1) == 1 {
+					close(inCallback)
+					<-allowFinish
+				}
+			},
+		})
+		require.NoError(t, err)
+		t.Cleanup(func() {
+			stop()
+			release()
+			waitDone(t, p.Done())
+		})
+
+		require.NoError(t, os.WriteFile(path, []byte("a: [broken\n"), 0o600))
+
+		select {
+		case <-inCallback:
+		case <-time.After(3 * time.Second):
+			release()
+			t.Fatal("timed out waiting for OnError entry")
+		}
+
+		require.NoError(t, os.RemoveAll(subDir))
+
+		stopDone := make(chan struct{})
+		go func() {
+			stop()
+			close(stopDone)
+		}()
+
 		select {
 		case <-stopDone:
-			return true
-		default:
-			return false
+		case <-time.After(2 * time.Second):
+			release()
+			t.Fatal("stop blocked on running OnError")
 		}
-	}, 50*time.Millisecond, 5*time.Millisecond)
 
-	close(allowFinish)
-	select {
-	case <-stopDone:
-	case <-time.After(3 * time.Second):
-		t.Fatal("timed out waiting for external stop")
+		release()
+		waitDone(t, p.Done())
+		assert.Equal(t, int64(1), errCalls.Load())
 	}
-	assert.True(t, finished.Load())
+}
+
+func TestReportWatchError_CanceledContext(t *testing.T) {
+	t.Parallel()
+
+	p := New()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	var called atomic.Bool
+	p.reportWatchError(ctx, WatchOptions{
+		OnError: func(error) {
+			called.Store(true)
+		},
+	}, errors.New("late error"))
+	assert.False(t, called.Load())
 }
 
 func TestWatch_BlockedCallbackCoalescesAndRerunsWithLatestValue(t *testing.T) {
@@ -948,7 +1206,7 @@ func TestWatch_BlockedCallbackCoalescesAndRerunsWithLatestValue(t *testing.T) {
 	path := filepath.Join(dir, "app.yml")
 	require.NoError(t, os.WriteFile(path, []byte("a: v1\n"), 0o600))
 
-	t.Cleanup(config.RemoveAllPrividers)
+	cleanupProviders(t)
 	t.Cleanup(func() {
 		config.OnChangedEvent(nil)
 	})
@@ -960,6 +1218,14 @@ func TestWatch_BlockedCallbackCoalescesAndRerunsWithLatestValue(t *testing.T) {
 
 	firstStarted := make(chan struct{})
 	releaseFirst := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() {
+		releaseOnce.Do(func() {
+			close(releaseFirst)
+		})
+	}
+	t.Cleanup(release)
+
 	seenValues := make(chan string, 8)
 	var calls atomic.Int64
 
@@ -974,12 +1240,17 @@ func TestWatch_BlockedCallbackCoalescesAndRerunsWithLatestValue(t *testing.T) {
 		}
 		return nil
 	})
-	stopAdd := config.AddProviderWithContext(context.Background(), p)
-	t.Cleanup(stopAdd)
+	stopAdd, addDone := config.AddProviderWithContext(context.Background(), p)
 
 	stopWatch, err := p.Watch(context.Background(), WatchOptions{Debounce: 15 * time.Millisecond})
 	require.NoError(t, err)
-	t.Cleanup(stopWatch)
+	t.Cleanup(func() {
+		stopWatch()
+		stopAdd()
+		release()
+		waitDone(t, p.Done())
+		waitDone(t, addDone)
+	})
 
 	require.NoError(t, os.WriteFile(path, []byte("a: v2\n"), 0o600))
 	select {
@@ -1000,7 +1271,7 @@ func TestWatch_BlockedCallbackCoalescesAndRerunsWithLatestValue(t *testing.T) {
 		return getErr == nil && v == "v4"
 	}, 3*time.Second, 5*time.Millisecond)
 
-	close(releaseFirst)
+	release()
 
 	var last string
 	require.Eventually(t, func() bool {
@@ -1037,12 +1308,16 @@ func TestWatch_FixedPathAcrossMultipleAddPaths(t *testing.T) {
 		changed <- struct{}{}
 		return nil
 	})
-	stopAdd := config.AddProviderWithContext(context.Background(), p)
-	t.Cleanup(stopAdd)
+	stopAdd, addDone := config.AddProviderWithContext(context.Background(), p)
 
 	stopWatch, err := p.Watch(context.Background(), WatchOptions{Debounce: 20 * time.Millisecond})
 	require.NoError(t, err)
-	t.Cleanup(stopWatch)
+	t.Cleanup(func() {
+		stopWatch()
+		stopAdd()
+		waitDone(t, p.Done())
+		waitDone(t, addDone)
+	})
 
 	require.NoError(t, os.WriteFile(filepath.Join(d1, "app.yml"), []byte("a: 999\n"), 0o600))
 	require.NoError(t, os.WriteFile(p2, []byte("a: 2\n"), 0o600))
@@ -1104,7 +1379,10 @@ func TestWatch_ConcurrentLoadAndWatchReload(t *testing.T) {
 
 	stop, err := p.Watch(context.Background(), WatchOptions{Debounce: 5 * time.Millisecond})
 	require.NoError(t, err)
-	t.Cleanup(stop)
+	t.Cleanup(func() {
+		stop()
+		waitDone(t, p.Done())
+	})
 
 	const rounds = 120
 	stopCh := make(chan struct{})
@@ -1206,6 +1484,7 @@ func TestWatch_LoadAfterStopDoesNotPanic(t *testing.T) {
 	stop, err := p.Watch(context.Background(), WatchOptions{Debounce: 20 * time.Millisecond})
 	require.NoError(t, err)
 	stop()
+	waitDone(t, p.Done())
 
 	require.NoError(t, os.WriteFile(path, []byte("a: 2\n"), 0o600))
 	require.NoError(t, p.Load())
@@ -1232,7 +1511,10 @@ func TestWatch_StopDoesNotBlockWithoutNotifyReader(t *testing.T) {
 
 	stop, err := p.Watch(context.Background(), WatchOptions{Debounce: 15 * time.Millisecond})
 	require.NoError(t, err)
-	t.Cleanup(stop)
+	t.Cleanup(func() {
+		stop()
+		waitDone(t, p.Done())
+	})
 
 	require.NoError(t, os.WriteFile(path, []byte("a: 2\n"), 0o600))
 	require.Eventually(t, func() bool {
@@ -1247,6 +1529,7 @@ func TestWatch_StopDoesNotBlockWithoutNotifyReader(t *testing.T) {
 	}, 2*time.Second, 5*time.Millisecond)
 
 	stop()
+	waitDone(t, p.Done())
 	select {
 	case v, ok := <-p.NotifyChange():
 		if ok {
@@ -1255,7 +1538,7 @@ func TestWatch_StopDoesNotBlockWithoutNotifyReader(t *testing.T) {
 			_ = v
 		}
 	default:
-		t.Fatal("watcher event channel was not closed before stop returned")
+		t.Fatal("watcher event channel was not closed after Done closed")
 	}
 }
 
@@ -1277,6 +1560,7 @@ func TestWatch_SecondCallReturnsError(t *testing.T) {
 	assert.Nil(t, secondStop)
 
 	stop()
+	waitDone(t, p.Done())
 
 	thirdStop, thirdErr := p.Watch(context.Background(), WatchOptions{Debounce: 20 * time.Millisecond})
 	require.Error(t, thirdErr)

@@ -26,8 +26,11 @@ if err := fileProvider.Load(); err != nil {
     return err
 }
 
-stopAdd := config.AddProviderWithContext(ctx, fileProvider) // ctx 不可為 nil，否則 panic
-defer stopAdd()
+stopAdd, addDone := config.AddProviderWithContext(ctx, fileProvider) // ctx 不可為 nil，否則 panic
+defer func() {
+    stopAdd()
+    <-addDone
+}()
 
 appID, err := config.String("app.id")
 port, err := config.Int32("web.port", 10080)
@@ -60,10 +63,14 @@ stopWatch, err := fileProvider.Watch(ctx, file.WatchOptions{ // ctx 不可為 ni
 if err != nil {
     return err
 }
-defer stopWatch()
+defer func() {
+    stopWatch()
+    <-fileProvider.Done()
+}()
 ```
 
-- 在變更回呼或 `OnError` 內呼叫 `stop`／`RemoveAllPrividers` 時只取消而不等待自己返回；從外部 goroutine 呼叫時會等待進行中的回呼完成後才返回，且返回後不再開始新的回呼。
+- `stopWatch()`、`stopAdd()` 與 `RemoveAllPrividers()` 只取消而不等待，在任何 goroutine（包括變更回呼或 `OnError` 回呼內，或多個 provider 互相停止）呼叫皆立即返回；回呼開始前會在鎖內確認尚未取消，因此 `stop` 返回後不再開始新的回呼。
+- 若要在回呼之外等待背景 goroutine 完全退出，可等待 `fileProvider.Done()`、`AddProviderWithContext` 回傳的 `done` channel，或呼叫 `config.WaitProviders(ctx)`。
 
 ## 更新檢查
 `file.FileProvider` 採用快取與內容雜湊機制：內容相同時重讀不回傳錯誤也不觸發變更通知；僅在解碼成功時原子替換整份設定與原始內容。

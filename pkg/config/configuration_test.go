@@ -99,8 +99,27 @@ func TestNoProvider(t *testing.T) {
 	assert.Equal(t, 5, count)
 }
 
+func waitDone(t *testing.T, done <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for done channel")
+	}
+}
+
+func cleanupProviders(t *testing.T) {
+	t.Helper()
+	t.Cleanup(func() {
+		config.RemoveAllPrividers()
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = config.WaitProviders(ctx)
+	})
+}
+
 func TestAddProviders(t *testing.T) {
-	t.Cleanup(config.RemoveAllPrividers)
+	cleanupProviders(t)
 	config.RemoveAllPrividers()
 
 	envProvider := env.New()
@@ -129,7 +148,7 @@ func TestAddProviders(t *testing.T) {
 }
 
 func TestConverterType(t *testing.T) {
-	t.Cleanup(config.RemoveAllPrividers)
+	cleanupProviders(t)
 	config.RemoveAllPrividers()
 
 	fileProvder := file.New()
@@ -217,7 +236,7 @@ func TestConverterType(t *testing.T) {
 }
 
 func TestScan(t *testing.T) {
-	t.Cleanup(config.RemoveAllPrividers)
+	cleanupProviders(t)
 	config.RemoveAllPrividers()
 
 	fileProvder := file.New()
@@ -262,7 +281,7 @@ func TestScan(t *testing.T) {
 }
 
 func TestScan_InvalidTargetReturnsError(t *testing.T) {
-	t.Cleanup(config.RemoveAllPrividers)
+	cleanupProviders(t)
 	config.RemoveAllPrividers()
 
 	fileProvider := file.New()
@@ -321,7 +340,7 @@ func (s *stubProvider) set(m map[string]interface{}) {
 }
 
 func TestScanStrict_RejectsUnknownKeys(t *testing.T) {
-	t.Cleanup(config.RemoveAllPrividers)
+	cleanupProviders(t)
 
 	tests := []struct {
 		name        string
@@ -404,7 +423,7 @@ func TestScanStrict_RejectsUnknownKeys(t *testing.T) {
 
 func TestAddProviderWithContext_StopAndRemoveAll(t *testing.T) {
 	defer goleak.VerifyNone(t)
-	t.Cleanup(config.RemoveAllPrividers)
+	cleanupProviders(t)
 	config.RemoveAllPrividers()
 
 	var count atomic.Int64
@@ -418,11 +437,12 @@ func TestAddProviderWithContext_StopAndRemoveAll(t *testing.T) {
 		config.OnChangedEvent(nil)
 	})
 
-	envStop := config.AddProviderWithContext(context.Background(), env.New())
-	defer envStop()
+	envStop, envDone := config.AddProviderWithContext(context.Background(), env.New())
+	waitDone(t, envDone)
+	envStop()
 
 	stub := newStubProvider(map[string]interface{}{"k": "v1"})
-	stop := config.AddProviderWithContext(context.Background(), stub)
+	stop, done := config.AddProviderWithContext(context.Background(), stub)
 
 	stub.ch <- true
 	select {
@@ -433,20 +453,20 @@ func TestAddProviderWithContext_StopAndRemoveAll(t *testing.T) {
 	assert.Equal(t, int64(1), count.Load())
 
 	stop()
+	waitDone(t, done)
 
-	select {
-	case stub.ch <- true:
-	default:
+	for i := 0; i < 100; i++ {
+		select {
+		case stub.ch <- true:
+		default:
+		}
 	}
-
-	assert.Never(t, func() bool {
-		return count.Load() > 1
-	}, 50*time.Millisecond, 5*time.Millisecond)
+	assert.Equal(t, int64(1), count.Load())
 }
 
 func TestAddProviderWithContext_ParentContextCancelStops(t *testing.T) {
 	defer goleak.VerifyNone(t)
-	t.Cleanup(config.RemoveAllPrividers)
+	cleanupProviders(t)
 	config.RemoveAllPrividers()
 
 	var count atomic.Int64
@@ -462,7 +482,7 @@ func TestAddProviderWithContext_ParentContextCancelStops(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	stub := newStubProvider(map[string]interface{}{"k": "v1"})
-	_ = config.AddProviderWithContext(ctx, stub)
+	_, done := config.AddProviderWithContext(ctx, stub)
 
 	stub.ch <- true
 	select {
@@ -470,86 +490,95 @@ func TestAddProviderWithContext_ParentContextCancelStops(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for change event")
 	}
+	assert.Equal(t, int64(1), count.Load())
 
 	cancel()
-	select {
-	case stub.ch <- true:
-	default:
+	waitDone(t, done)
+
+	for i := 0; i < 100; i++ {
+		select {
+		case stub.ch <- true:
+		default:
+		}
 	}
+	assert.Equal(t, int64(1), count.Load())
 }
 
-func TestAddProviderWithContext_ExternalStopWaitsForRunningCallback(t *testing.T) {
+func TestAddProviderWithContext_StopReturnsImmediatelyAndNoCallbackAfterStop(t *testing.T) {
 	defer goleak.VerifyNone(t)
-	t.Cleanup(config.RemoveAllPrividers)
+	cleanupProviders(t)
 	config.RemoveAllPrividers()
 
-	inCallback := make(chan struct{})
-	allowFinish := make(chan struct{})
-	var finished atomic.Bool
-	var calls atomic.Int64
-
-	config.OnChangedEvent(func() error {
-		if calls.Add(1) == 1 {
-			close(inCallback)
-			<-allowFinish
-			finished.Store(true)
+	for round := 0; round < 20; round++ {
+		inCallback := make(chan struct{})
+		allowFinish := make(chan struct{})
+		var releaseOnce sync.Once
+		release := func() {
+			releaseOnce.Do(func() {
+				close(allowFinish)
+			})
 		}
-		return nil
-	})
-	t.Cleanup(func() {
-		config.OnChangedEvent(nil)
-	})
+		t.Cleanup(release)
 
-	stub := newStubProvider(map[string]interface{}{"k": "v1"})
-	stop := config.AddProviderWithContext(context.Background(), stub)
+		var calls atomic.Int64
+		config.OnChangedEvent(func() error {
+			if calls.Add(1) == 1 {
+				close(inCallback)
+				<-allowFinish
+			}
+			return nil
+		})
 
-	stub.ch <- true
-	select {
-	case <-inCallback:
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for callback entry")
-	}
+		stub := &stubProvider{ch: make(chan bool, 100), m: map[string]interface{}{"k": "v1"}}
+		stop, done := config.AddProviderWithContext(context.Background(), stub)
 
-	stopDone := make(chan struct{})
-	go func() {
-		stop()
-		close(stopDone)
-	}()
-
-	assert.Never(t, func() bool {
+		stub.ch <- true
 		select {
-		case <-stopDone:
-			return true
-		default:
-			return false
+		case <-inCallback:
+		case <-time.After(2 * time.Second):
+			release()
+			t.Fatal("timed out waiting for callback entry")
 		}
-	}, 50*time.Millisecond, 5*time.Millisecond)
 
-	close(allowFinish)
-	select {
-	case <-stopDone:
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for stop")
-	}
-	assert.True(t, finished.Load())
+		for i := 0; i < 100; i++ {
+			stub.ch <- true
+		}
 
-	select {
-	case stub.ch <- true:
-	default:
+		stopReturned := make(chan struct{})
+		go func() {
+			stop()
+			close(stopReturned)
+		}()
+		select {
+		case <-stopReturned:
+		case <-time.After(2 * time.Second):
+			release()
+			t.Fatal("stop blocked on running callback")
+		}
+
+		release()
+		waitDone(t, done)
+		assert.Equal(t, int64(1), calls.Load())
 	}
-	assert.Never(t, func() bool {
-		return calls.Load() > 1
-	}, 50*time.Millisecond, 5*time.Millisecond)
+
+	config.OnChangedEvent(nil)
 }
 
 func TestRemoveAllProviders_InsideCallbackDoesNotDeadlock(t *testing.T) {
 	defer goleak.VerifyNone(t)
-	t.Cleanup(config.RemoveAllPrividers)
+	cleanupProviders(t)
 	config.RemoveAllPrividers()
 
 	stub := newStubProvider(map[string]interface{}{"k": "v1"})
 	removeReturned := make(chan struct{})
 	allowReturn := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() {
+		releaseOnce.Do(func() {
+			close(allowReturn)
+		})
+	}
+	t.Cleanup(release)
 	var calls atomic.Int64
 
 	config.OnChangedEvent(func() error {
@@ -569,23 +598,159 @@ func TestRemoveAllProviders_InsideCallbackDoesNotDeadlock(t *testing.T) {
 	select {
 	case <-removeReturned:
 	case <-time.After(2 * time.Second):
+		release()
 		t.Fatal("RemoveAllPrividers inside OnChangedEvent deadlocked")
 	}
-	close(allowReturn)
+	release()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	require.NoError(t, config.WaitProviders(ctx))
+
+	for i := 0; i < 100; i++ {
+		select {
+		case stub.ch <- true:
+		default:
+		}
+	}
+	assert.Equal(t, int64(1), calls.Load())
+}
+
+func recurseFrames(depth int, fn func()) int {
+	if depth <= 0 {
+		fn()
+		return 1
+	}
+	return recurseFrames(depth-1, fn) + 1
+}
+
+func TestRemoveAllProviders_InsideDeepRecursiveCallback(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	cleanupProviders(t)
+	config.RemoveAllPrividers()
+
+	stub := newStubProvider(map[string]interface{}{"k": "v1"})
+	removeReturned := make(chan struct{})
+	allowReturn := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() {
+		releaseOnce.Do(func() {
+			close(allowReturn)
+		})
+	}
+	t.Cleanup(release)
+
+	config.OnChangedEvent(func() error {
+		recurseFrames(100, func() {
+			config.RemoveAllPrividers()
+		})
+		close(removeReturned)
+		<-allowReturn
+		return nil
+	})
+	t.Cleanup(func() {
+		config.OnChangedEvent(nil)
+	})
+
+	config.AddProvider(stub)
+	stub.ch <- true
 
 	select {
-	case stub.ch <- true:
-	default:
+	case <-removeReturned:
+	case <-time.After(2 * time.Second):
+		release()
+		t.Fatal("RemoveAllPrividers inside 100-frame recursive callback deadlocked")
+	}
+	release()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	require.NoError(t, config.WaitProviders(ctx))
+}
+
+func TestAddProviderWithContext_MutualStopDoesNotDeadlock(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	cleanupProviders(t)
+	config.RemoveAllPrividers()
+
+	stub1 := newStubProvider(map[string]interface{}{"k": "v1"})
+	stub2 := newStubProvider(map[string]interface{}{"k": "v2"})
+
+	var mu sync.Mutex
+	var stop1, stop2 func()
+	enteredBoth := make(chan struct{})
+	allowFinish := make(chan struct{})
+	var closeOnce sync.Once
+	release := func() {
+		closeOnce.Do(func() {
+			close(allowFinish)
+		})
+	}
+	t.Cleanup(release)
+
+	var enteredCount atomic.Int64
+	stopReturned1 := make(chan struct{})
+	stopReturned2 := make(chan struct{})
+
+	var calls atomic.Int64
+	config.OnChangedEvent(func() error {
+		id := calls.Add(1)
+		if enteredCount.Add(1) == 2 {
+			close(enteredBoth)
+		} else {
+			select {
+			case <-enteredBoth:
+			case <-allowFinish:
+				return nil
+			}
+		}
+		mu.Lock()
+		s1, s2 := stop1, stop2
+		mu.Unlock()
+		if id == 1 {
+			s2()
+			close(stopReturned1)
+		} else {
+			s1()
+			close(stopReturned2)
+		}
+		<-allowFinish
+		return nil
+	})
+	t.Cleanup(func() {
+		config.OnChangedEvent(nil)
+	})
+
+	s1, done1 := config.AddProviderWithContext(context.Background(), stub1)
+	s2, done2 := config.AddProviderWithContext(context.Background(), stub2)
+	mu.Lock()
+	stop1, stop2 = s1, s2
+	mu.Unlock()
+
+	stub1.ch <- true
+	stub2.ch <- true
+
+	select {
+	case <-stopReturned1:
+	case <-time.After(2 * time.Second):
+		release()
+		t.Fatal("mutual stop 1 deadlocked")
+	}
+	select {
+	case <-stopReturned2:
+	case <-time.After(2 * time.Second):
+		release()
+		t.Fatal("mutual stop 2 deadlocked")
 	}
 
-	assert.Never(t, func() bool {
-		return calls.Load() > 1
-	}, 50*time.Millisecond, 5*time.Millisecond)
+	release()
+	waitDone(t, done1)
+	waitDone(t, done2)
 }
 
 func TestRemoveAllProviders_ClearsProviders(t *testing.T) {
 	defer goleak.VerifyNone(t)
-	t.Cleanup(config.RemoveAllPrividers)
+	cleanupProviders(t)
 	config.RemoveAllPrividers()
 
 	stub := newStubProvider(map[string]interface{}{"k": "v1"})
@@ -598,18 +763,96 @@ func TestRemoveAllProviders_ClearsProviders(t *testing.T) {
 	config.RemoveAllPrividers()
 	_, err = config.String("k")
 	require.ErrorIs(t, err, config.ErrKeyNotFound)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	require.NoError(t, config.WaitProviders(ctx))
+}
+
+func TestWaitProviders_NilContextReturnsError(t *testing.T) {
+	//nolint:staticcheck // verify nil context guard
+	err := config.WaitProviders(nil)
+	require.Error(t, err)
+}
+
+func TestWaitProviders_WaitsUntilRunningCallbackExits(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	cleanupProviders(t)
+	config.RemoveAllPrividers()
+
+	inCallback := make(chan struct{})
+	allowFinish := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() {
+		releaseOnce.Do(func() {
+			close(allowFinish)
+		})
+	}
+	t.Cleanup(release)
+
+	var finished atomic.Bool
+	config.OnChangedEvent(func() error {
+		close(inCallback)
+		<-allowFinish
+		finished.Store(true)
+		return nil
+	})
+	t.Cleanup(func() {
+		config.OnChangedEvent(nil)
+	})
+
+	stub := newStubProvider(map[string]interface{}{"k": "v1"})
+	config.AddProvider(stub)
+	stub.ch <- true
+
+	select {
+	case <-inCallback:
+	case <-time.After(2 * time.Second):
+		release()
+		t.Fatal("timed out waiting for callback")
+	}
+
+	config.RemoveAllPrividers()
+
+	waitDoneCh := make(chan error, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		waitDoneCh <- config.WaitProviders(ctx)
+	}()
+
+	assert.Never(t, func() bool {
+		select {
+		case <-waitDoneCh:
+			return true
+		default:
+			return false
+		}
+	}, 50*time.Millisecond, 5*time.Millisecond)
+
+	release()
+	select {
+	case err := <-waitDoneCh:
+		require.NoError(t, err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for WaitProviders")
+	}
+	assert.True(t, finished.Load())
 }
 
 func TestAddProvider_NilOnChangedEventDoesNotPanic(t *testing.T) {
 	defer goleak.VerifyNone(t)
-	t.Cleanup(config.RemoveAllPrividers)
+	cleanupProviders(t)
 	config.RemoveAllPrividers()
 	config.OnChangedEvent(nil)
 
 	ch := make(chan bool)
 	p := &unbufferedStubProvider{ch: ch, m: map[string]interface{}{"k": "v"}}
-	stop := config.AddProviderWithContext(context.Background(), p)
-	defer stop()
+	stop, done := config.AddProviderWithContext(context.Background(), p)
+	defer func() {
+		stop()
+		waitDone(t, done)
+	}()
 
 	select {
 	case ch <- true:
@@ -641,7 +884,7 @@ func (u *unbufferedStubProvider) Get(key string) (interface{}, error) {
 }
 
 func TestAddProviderWithContext_NilContextPanics(t *testing.T) {
-	t.Cleanup(config.RemoveAllPrividers)
+	cleanupProviders(t)
 	config.RemoveAllPrividers()
 
 	stub := newStubProvider(map[string]interface{}{"k": "v"})
@@ -652,7 +895,7 @@ func TestAddProviderWithContext_NilContextPanics(t *testing.T) {
 }
 
 func TestScan_WeaklyTypedAndFallbackAndErrors(t *testing.T) {
-	t.Cleanup(config.RemoveAllPrividers)
+	cleanupProviders(t)
 
 	t.Run("weakly typed string to int", func(t *testing.T) {
 		config.RemoveAllPrividers()
@@ -705,7 +948,7 @@ func TestScan_WeaklyTypedAndFallbackAndErrors(t *testing.T) {
 }
 
 func TestConfig_ConcurrentProvidersAndScan(t *testing.T) {
-	t.Cleanup(config.RemoveAllPrividers)
+	cleanupProviders(t)
 	t.Cleanup(func() {
 		config.OnChangedEvent(nil)
 	})
@@ -715,8 +958,11 @@ func TestConfig_ConcurrentProvidersAndScan(t *testing.T) {
 		"web": map[string]interface{}{"port": 10080, "ping": true},
 		"env": "prod",
 	})
-	stop := config.AddProviderWithContext(context.Background(), stub)
-	defer stop()
+	stop, done := config.AddProviderWithContext(context.Background(), stub)
+	defer func() {
+		stop()
+		waitDone(t, done)
+	}()
 
 	const iterations = 200
 	stopCh := make(chan struct{})
@@ -732,8 +978,9 @@ func TestConfig_ConcurrentProvidersAndScan(t *testing.T) {
 				return nil
 			})
 			extra := newStubProvider(map[string]interface{}{"extra": "1"})
-			stopExtra := config.AddProviderWithContext(context.Background(), extra)
+			stopExtra, extraDone := config.AddProviderWithContext(context.Background(), extra)
 			stopExtra()
+			waitDone(t, extraDone)
 			stub.set(map[string]interface{}{
 				"web": map[string]interface{}{"port": 10081, "ping": false},
 				"env": "staging",

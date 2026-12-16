@@ -4,10 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"runtime"
-	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/mitchellh/mapstructure"
@@ -25,61 +22,43 @@ var (
 type ChangedEvent func() error
 
 type providerEntry struct {
-	cancel     context.CancelFunc
-	wg         sync.WaitGroup
-	inCallback atomic.Bool
-	stopOnce   sync.Once
+	cbMu     sync.Mutex
+	cancel   context.CancelFunc
+	done     chan struct{}
+	stopOnce sync.Once
 }
 
 func (e *providerEntry) stop() {
 	e.stopOnce.Do(func() {
+		e.cbMu.Lock()
 		e.cancel()
+		e.cbMu.Unlock()
 	})
-	if e.inCallback.Load() && hasCallFrame(".(*providerEntry).invokeCallback") {
-		return
-	}
-	e.wg.Wait()
-}
-
-//go:noinline
-func (e *providerEntry) invokeCallback(fn ChangedEvent) {
-	e.inCallback.Store(true)
-	defer e.inCallback.Store(false)
-	_ = fn()
-}
-
-func hasCallFrame(funcSuffix string) bool {
-	var pcs [64]uintptr
-	n := runtime.Callers(2, pcs[:])
-	frames := runtime.CallersFrames(pcs[:n])
-	for {
-		frame, more := frames.Next()
-		if strings.HasSuffix(frame.Function, funcSuffix) {
-			return true
-		}
-		if !more {
-			break
-		}
-	}
-	return false
 }
 
 func (e *providerEntry) forward(ctx context.Context, ch <-chan bool) {
-	defer e.wg.Done()
+	defer close(e.done)
 
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case _, ok := <-ch:
-			if !ok || ctx.Err() != nil {
+			if !ok {
+				return
+			}
+			e.cbMu.Lock()
+			if ctx.Err() != nil {
+				e.cbMu.Unlock()
 				return
 			}
 			cfg.rwMutex.RLock()
 			fn := cfg.changedEvent
 			cfg.rwMutex.RUnlock()
+			e.cbMu.Unlock()
+
 			if fn != nil {
-				e.invokeCallback(fn)
+				_ = fn()
 			}
 		}
 	}
@@ -88,6 +67,7 @@ func (e *providerEntry) forward(ctx context.Context, ch <-chan bool) {
 type Configuration struct {
 	providers    []Provider
 	entries      []*providerEntry
+	stopping     []*providerEntry
 	rwMutex      sync.RWMutex
 	changedEvent ChangedEvent
 }
@@ -114,15 +94,18 @@ func AddProvider(provider Provider) {
 
 // AddProviderWithContext registers a provider and forwards its NotifyChange events until ctx is
 // canceled, the provider channel closes, or the returned stop function is called.
-// Passing a nil ctx panics.
-func AddProviderWithContext(ctx context.Context, provider Provider) func() {
+// The returned stop function cancels forwarding immediately without waiting; done is closed once
+// the forwarding goroutine has exited. Passing a nil ctx panics.
+func AddProviderWithContext(ctx context.Context, provider Provider) (func(), <-chan struct{}) {
 	if ctx == nil {
 		panic("config: nil context")
 	}
 
 	stopCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
 	entry := &providerEntry{
 		cancel: cancel,
+		done:   done,
 	}
 
 	cfg.rwMutex.Lock()
@@ -134,24 +117,69 @@ func AddProviderWithContext(ctx context.Context, provider Provider) func() {
 	cfg.rwMutex.Unlock()
 
 	if ch := provider.NotifyChange(); ch != nil {
-		entry.wg.Add(1)
 		go entry.forward(stopCtx, ch)
+	} else {
+		close(done)
 	}
 
-	return entry.stop
+	return entry.stop, done
 }
 
-// RemoveAllPrividers clears all registered providers and stops their forwarding goroutines.
+func pruneStoppedEntries(entries []*providerEntry) []*providerEntry {
+	var alive []*providerEntry
+	for _, e := range entries {
+		select {
+		case <-e.done:
+		default:
+			alive = append(alive, e)
+		}
+	}
+	return alive
+}
+
+// RemoveAllPrividers clears all registered providers and cancels their forwarding goroutines
+// without waiting. Call WaitProviders outside any callback to wait for them to exit.
 func RemoveAllPrividers() {
 	cfg.rwMutex.Lock()
 	entries := cfg.entries
 	cfg.providers = []Provider{}
 	cfg.entries = nil
+	alive := pruneStoppedEntries(cfg.stopping)
+	alive = append(alive, entries...)
+	cfg.stopping = alive
 	cfg.rwMutex.Unlock()
 
 	for _, e := range entries {
 		e.stop()
 	}
+}
+
+// WaitProviders waits until all provider forwarding goroutines registered prior to this call
+// have exited, or until ctx is canceled. Passing a nil ctx returns an error.
+func WaitProviders(ctx context.Context) error {
+	if ctx == nil {
+		return errors.New("config: nil context")
+	}
+
+	cfg.rwMutex.Lock()
+	pending := make([]*providerEntry, 0, len(cfg.entries)+len(cfg.stopping))
+	pending = append(pending, cfg.entries...)
+	pending = append(pending, cfg.stopping...)
+	cfg.rwMutex.Unlock()
+
+	for _, e := range pending {
+		select {
+		case <-e.done:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+
+	cfg.rwMutex.Lock()
+	cfg.stopping = pruneStoppedEntries(cfg.stopping)
+	cfg.rwMutex.Unlock()
+
+	return nil
 }
 
 func providersSnapshot() []Provider {
