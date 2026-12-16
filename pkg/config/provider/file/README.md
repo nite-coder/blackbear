@@ -17,6 +17,13 @@
 - 若新內容無法解碼（例如 YAML/JSON 語法錯誤），保留原本正常的快取與原始內容不變並回傳錯誤。
 - 若檔案內容雜湊與上次相同，`Load()` 回傳 `nil`，監看模式不會發送變更事件。
 
+## 嚴格 YAML 解碼（`DecodeStrict`）
+
+- `DecodeStrict(target any) error` 以 `go.yaml.in/yaml/v4` `Decoder`（`KnownFields(true)`）將最近一次成功載入的原始內容嚴格解碼至 `target`，保留 `yaml` tag、`,inline`、自訂 `UnmarshalYAML`、型別嚴格性與含行號的錯誤訊息；內容為 JSON 時亦使用同一 YAML 解碼器（YAML 為 JSON 的超集）。
+- 支援以 `*yaml.Node` 為目標取得節點樹，供呼叫端檢查文件是否為 mapping 及檔案明寫的鍵。
+- 尚未有任何成功載入紀錄（包含首次 `Load()`/`LoadContent()` 失敗）時呼叫會回傳 `file.ErrNotLoaded`；傳入 `nil` 目標會回傳錯誤，皆不 panic。內容為空或僅含空白／註解（YAML 解碼器回傳 `io.EOF`）時不報錯且保留 `target` 原值不動。
+- 讀取內容時以 `rwMutex` 讀鎖取得最近一次成功內容的複本後立即放鎖再解碼（`UnmarshalYAML` 不在鎖內執行），可與 `Watch` 並行並讀取重讀後的新內容，且不影響 `Get()`、`Content()` 與 `config.Scan`／`ScanStrict` 的既有行為。
+
 ## 目錄監看與生命週期
 
 - `Watch(ctx, WatchOptions)` 不接受 `nil` `ctx`（傳入 `nil` 會回傳錯誤）。開始監看時會固定使用當下解析到的設定檔路徑（多個 `AddPath` 時不再於候選目錄間換檔），並以 `filepath.EvalSymlinks` 解析設定檔路徑，同時監看連結所在目錄與解析後目標所在目錄（相同目錄時只監看一個）。連結目錄中發生連結檔名、`..data` 事件，或使解析結果改變的 `Create`/`Rename`/`Remove` 事件時會重新解析（連結目錄內其他無關檔案的純 `Write` 事件不會觸發重新解析），若目標目錄改變則先加入新目標目錄成功後才更新目標路徑與目標目錄狀態並移除舊目標目錄、排一次重讀；若加入新目標目錄失敗則回報一次錯誤、標為未就緒並於下一個事件重試。只有解析後目標本就位於連結所在目錄（`sameDir`）或另行監看的目標目錄內，檔名等於解析後目標檔名的事件才會排一次重讀（支援同目錄不同檔名 symlink、跨目錄 symlink、原子 `rename`、編輯器備份 `rename`、`..data` 切換與換連結後直接改新目標檔）。每次重讀照舊由作業系統解析連結路徑。

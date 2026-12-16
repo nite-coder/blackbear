@@ -22,6 +22,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/goleak"
+	"go.yaml.in/yaml/v4"
 )
 
 func TestMain(m *testing.M) {
@@ -2861,4 +2862,573 @@ func TestWatch_RemovedTargetDirSameNameInLinkDirIgnored(t *testing.T) {
 		assert.Equal(t, int64(1), count.Load())
 		assert.Equal(t, errCountAfterRemove, errCount.Load())
 	})
+}
+
+type strictPositiveInt int
+
+func (v *strictPositiveInt) UnmarshalYAML(node *yaml.Node) error {
+	var n int
+	if err := node.Decode(&n); err != nil {
+		return err
+	}
+	if n <= 0 {
+		return fmt.Errorf("line %d: value must be positive, got %d", node.Line, n)
+	}
+	*v = strictPositiveInt(n)
+	return nil
+}
+
+type strictInlineSettings struct {
+	Tune int `yaml:"tune"`
+}
+
+type strictNestedConfig struct {
+	Host string `yaml:"host"`
+	Size int    `yaml:"size"`
+}
+
+type strictDecodeConfig struct {
+	Name    string               `yaml:"name"`
+	Port    int                  `yaml:"port"`
+	Enabled bool                 `yaml:"enabled"`
+	Tags    []string             `yaml:"tags"`
+	Count   strictPositiveInt    `yaml:"count"`
+	Inline  strictInlineSettings `yaml:",inline"`
+	Nested  *strictNestedConfig  `yaml:"nested"`
+}
+
+func TestFileProvider_DecodeStrict(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name        string
+		configType  ConfigType
+		content     string
+		want        strictDecodeConfig
+		wantErr     bool
+		wantContain []string
+	}{
+		{
+			name:       "valid yaml with tags, nested struct, and inline",
+			configType: ConfigTypeYAML,
+			content: `
+name: svc
+port: 8080
+enabled: true
+tags:
+  - alpha
+  - beta
+count: 3
+tune: 9
+nested:
+  host: 127.0.0.1
+  size: 4
+`,
+			want: strictDecodeConfig{
+				Name:    "svc",
+				Port:    8080,
+				Enabled: true,
+				Tags:    []string{"alpha", "beta"},
+				Count:   3,
+				Inline:  strictInlineSettings{Tune: 9},
+				Nested:  &strictNestedConfig{Host: "127.0.0.1", Size: 4},
+			},
+		},
+		{
+			name:       "valid json with ConfigTypeJSON",
+			configType: ConfigTypeJSON,
+			content:    `{"name":"svc","port":8080,"enabled":true,"tags":["a","b"],"count":5,"tune":11,"nested":{"host":"localhost","size":2}}`,
+			want: strictDecodeConfig{
+				Name:    "svc",
+				Port:    8080,
+				Enabled: true,
+				Tags:    []string{"a", "b"},
+				Count:   5,
+				Inline:  strictInlineSettings{Tune: 11},
+				Nested:  &strictNestedConfig{Host: "localhost", Size: 2},
+			},
+		},
+		{
+			name:       "valid json with ConfigTypeYAML",
+			configType: ConfigTypeYAML,
+			content:    `{"name":"svc","port":9090,"count":2,"tune":7}`,
+			want: strictDecodeConfig{
+				Name:   "svc",
+				Port:   9090,
+				Count:  2,
+				Inline: strictInlineSettings{Tune: 7},
+			},
+		},
+		{
+			name:        "unknown top-level key rejected with line",
+			configType:  ConfigTypeYAML,
+			content:     "name: svc\nunknown_key: 1\n",
+			wantErr:     true,
+			wantContain: []string{"line 2", "unknown_key"},
+		},
+		{
+			name:        "unknown nested key rejected with line",
+			configType:  ConfigTypeYAML,
+			content:     "nested:\n  host: localhost\n  extra: 1\n",
+			wantErr:     true,
+			wantContain: []string{"line 3", "extra"},
+		},
+		{
+			name:        "unknown json key rejected with line",
+			configType:  ConfigTypeJSON,
+			content:     "{\"name\":\"svc\",\"bogus\":1}",
+			wantErr:     true,
+			wantContain: []string{"line 1", "bogus"},
+		},
+		{
+			name:        "string for int rejected with line",
+			configType:  ConfigTypeYAML,
+			content:     "name: svc\nport: \"5\"\n",
+			wantErr:     true,
+			wantContain: []string{"line 2", "into int"},
+		},
+		{
+			name:        "float for int rejected with line",
+			configType:  ConfigTypeYAML,
+			content:     "port: 2.5\n",
+			wantErr:     true,
+			wantContain: []string{"line 1", "into int"},
+		},
+		{
+			name:        "string for bool rejected with line",
+			configType:  ConfigTypeYAML,
+			content:     "enabled: \"true\"\n",
+			wantErr:     true,
+			wantContain: []string{"line 1", "into bool"},
+		},
+		{
+			name:        "scalar for slice rejected with line",
+			configType:  ConfigTypeYAML,
+			content:     "tags: single\n",
+			wantErr:     true,
+			wantContain: []string{"line 1", "into []string"},
+		},
+		{
+			name:        "sequence for string rejected with line",
+			configType:  ConfigTypeYAML,
+			content:     "name: [123]\n",
+			wantErr:     true,
+			wantContain: []string{"line 1", "into string"},
+		},
+		{
+			name:       "custom UnmarshalYAML accepts positive value",
+			configType: ConfigTypeYAML,
+			content:    "count: 7\n",
+			want: strictDecodeConfig{
+				Count: 7,
+			},
+		},
+		{
+			name:        "custom UnmarshalYAML rejects non-positive with line",
+			configType:  ConfigTypeYAML,
+			content:     "name: ok\ncount: 0\n",
+			wantErr:     true,
+			wantContain: []string{"line 2", "value must be positive"},
+		},
+		{
+			name:        "custom UnmarshalYAML rejects wrong scalar type",
+			configType:  ConfigTypeYAML,
+			content:     "name: ok\ncount: \"5\"\n",
+			wantErr:     true,
+			wantContain: []string{"line 2", "into int"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			p := New()
+			p.SetConfigType(tt.configType)
+			require.NoError(t, p.LoadContent(tt.content))
+
+			var got strictDecodeConfig
+			err := p.DecodeStrict(&got)
+			if tt.wantErr {
+				require.Error(t, err)
+				for _, substr := range tt.wantContain {
+					assert.Contains(t, err.Error(), substr)
+				}
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, got)
+		})
+	}
+
+	t.Run("failed reload preserves last valid content for DecodeStrict", func(t *testing.T) {
+		t.Parallel()
+
+		p := New()
+		require.NoError(t, p.LoadContent("name: v1\nport: 8080\n"))
+		require.Error(t, p.LoadContent("port: [broken\n"))
+
+		var got strictDecodeConfig
+		require.NoError(t, p.DecodeStrict(&got))
+		assert.Equal(t, "v1", got.Name)
+		assert.Equal(t, 8080, got.Port)
+	})
+}
+
+func TestFileProvider_DecodeStrict_YAMLNode(t *testing.T) {
+	t.Parallel()
+
+	t.Run("mapping document exposes stated top-level keys in order", func(t *testing.T) {
+		t.Parallel()
+
+		p := New()
+		require.NoError(t, p.LoadContent("port: 0\nname: svc\ntune: 3\n"))
+
+		var doc yaml.Node
+		require.NoError(t, p.DecodeStrict(&doc))
+		require.Equal(t, yaml.DocumentNode, doc.Kind)
+		require.Len(t, doc.Content, 1)
+		mapping := doc.Content[0]
+		require.Equal(t, yaml.MappingNode, mapping.Kind)
+
+		var keys []string
+		for i := 0; i < len(mapping.Content); i += 2 {
+			keys = append(keys, mapping.Content[i].Value)
+		}
+		assert.Equal(t, []string{"port", "name", "tune"}, keys)
+	})
+
+	nonMappings := []struct {
+		name    string
+		content string
+	}{
+		{name: "null document", content: "null\n"},
+		{name: "tilde null document", content: "~\n"},
+	}
+
+	for _, tt := range nonMappings {
+		t.Run(tt.name+" is not a mapping", func(t *testing.T) {
+			t.Parallel()
+
+			p := New()
+			require.NoError(t, p.LoadContent(tt.content))
+
+			var doc yaml.Node
+			require.NoError(t, p.DecodeStrict(&doc))
+			require.Equal(t, yaml.DocumentNode, doc.Kind)
+			require.Len(t, doc.Content, 1)
+			assert.NotEqual(t, yaml.MappingNode, doc.Content[0].Kind)
+		})
+	}
+
+	t.Run("empty content leaves yaml.Node untouched", func(t *testing.T) {
+		t.Parallel()
+
+		p := New()
+		require.NoError(t, p.LoadContent(""))
+
+		var doc yaml.Node
+		require.NoError(t, p.DecodeStrict(&doc))
+		assert.Empty(t, doc.Content)
+		assert.Equal(t, yaml.Kind(0), doc.Kind)
+	})
+}
+
+func TestFileProvider_DecodeStrict_EmptyAndNotLoaded(t *testing.T) {
+	t.Parallel()
+
+	t.Run("unloaded provider returns ErrNotLoaded without panic", func(t *testing.T) {
+		t.Parallel()
+
+		p := New()
+		got := strictDecodeConfig{Name: "keep", Port: 7070}
+		err := p.DecodeStrict(&got)
+		require.Error(t, err)
+		require.ErrorIs(t, err, ErrNotLoaded)
+		assert.Equal(t, strictDecodeConfig{Name: "keep", Port: 7070}, got)
+	})
+
+	t.Run("failed Load keeps provider unloaded and returns ErrNotLoaded", func(t *testing.T) {
+		t.Parallel()
+
+		p := New()
+		p.AddPath(t.TempDir())
+		require.Error(t, p.Load())
+
+		got := strictDecodeConfig{Name: "keep", Port: 7070}
+		err := p.DecodeStrict(&got)
+		require.ErrorIs(t, err, ErrNotLoaded)
+		assert.Equal(t, strictDecodeConfig{Name: "keep", Port: 7070}, got)
+	})
+
+	t.Run("failed LoadContent keeps provider unloaded and returns ErrNotLoaded", func(t *testing.T) {
+		t.Parallel()
+
+		p := New()
+		require.Error(t, p.LoadContent("port: [broken\n"))
+
+		var got strictDecodeConfig
+		err := p.DecodeStrict(&got)
+		require.ErrorIs(t, err, ErrNotLoaded)
+	})
+
+	t.Run("empty LoadContent returns nil and preserves target", func(t *testing.T) {
+		t.Parallel()
+
+		p := New()
+		require.NoError(t, p.LoadContent(""))
+
+		got := strictDecodeConfig{Name: "default", Port: 8080}
+		require.NoError(t, p.DecodeStrict(&got))
+		assert.Equal(t, strictDecodeConfig{Name: "default", Port: 8080}, got)
+	})
+
+	t.Run("empty file via Load returns nil and preserves target", func(t *testing.T) {
+		t.Parallel()
+
+		dir := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "app.yml"), []byte(""), 0o600))
+
+		p := New()
+		p.AddPath(dir)
+		require.NoError(t, p.Load())
+
+		got := strictDecodeConfig{Name: "default", Port: 8080}
+		require.NoError(t, p.DecodeStrict(&got))
+		assert.Equal(t, strictDecodeConfig{Name: "default", Port: 8080}, got)
+	})
+
+	t.Run("whitespace and comment-only file via Load returns nil and preserves target", func(t *testing.T) {
+		t.Parallel()
+
+		dir := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "app.yml"), []byte("   \n# comment only\n"), 0o600))
+
+		p := New()
+		p.AddPath(dir)
+		require.NoError(t, p.Load())
+
+		got := strictDecodeConfig{Name: "default", Port: 8080}
+		require.NoError(t, p.DecodeStrict(&got))
+		assert.Equal(t, strictDecodeConfig{Name: "default", Port: 8080}, got)
+	})
+
+	t.Run("nil target on non-empty content returns error without panic", func(t *testing.T) {
+		t.Parallel()
+
+		p := New()
+		require.NoError(t, p.LoadContent("port: 8080\n"))
+
+		err := p.DecodeStrict(nil)
+		require.ErrorContains(t, err, "nil")
+	})
+
+	t.Run("nil target on empty content returns error without panic", func(t *testing.T) {
+		t.Parallel()
+
+		p := New()
+		require.NoError(t, p.LoadContent(""))
+
+		err := p.DecodeStrict(nil)
+		require.ErrorContains(t, err, "nil")
+	})
+
+	t.Run("nil receiver returns ErrNotLoaded without panic", func(t *testing.T) {
+		t.Parallel()
+
+		var p *FileProvider
+		var got strictDecodeConfig
+		err := p.DecodeStrict(&got)
+		require.ErrorIs(t, err, ErrNotLoaded)
+	})
+}
+
+func TestFileProvider_DecodeStrict_WithWatch(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "app.yml")
+	require.NoError(t, os.WriteFile(path, []byte("name: v1\nport: 8080\ntune: 1\n"), 0o600))
+
+	p := New()
+	p.AddPath(dir)
+	require.NoError(t, p.Load())
+
+	var cfg strictDecodeConfig
+	require.NoError(t, p.DecodeStrict(&cfg))
+	assert.Equal(t, "v1", cfg.Name)
+	assert.Equal(t, 8080, cfg.Port)
+	assert.Equal(t, 1, cfg.Inline.Tune)
+
+	errCh := make(chan error, 4)
+	stopWatch, err := p.Watch(context.Background(), WatchOptions{
+		Debounce: 20 * time.Millisecond,
+		OnError: func(watchErr error) {
+			errCh <- watchErr
+		},
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		stopWatch()
+		waitDone(t, p.Done())
+	})
+
+	tmpPath := filepath.Join(dir, "app.yml.tmp")
+	require.NoError(t, os.WriteFile(tmpPath, []byte("name: v2\nport: 9090\ntune: 2\n"), 0o600))
+	require.NoError(t, os.Rename(tmpPath, path))
+
+	select {
+	case <-p.NotifyChange():
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for watch reload notification")
+	}
+
+	var updated strictDecodeConfig
+	require.NoError(t, p.DecodeStrict(&updated))
+	assert.Equal(t, "v2", updated.Name)
+	assert.Equal(t, 9090, updated.Port)
+	assert.Equal(t, 2, updated.Inline.Tune)
+
+	require.NoError(t, os.WriteFile(tmpPath, []byte("port: [broken\n"), 0o600))
+	require.NoError(t, os.Rename(tmpPath, path))
+
+	select {
+	case watchErr := <-errCh:
+		require.Error(t, watchErr)
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for invalid YAML watch error")
+	}
+
+	var preserved strictDecodeConfig
+	require.NoError(t, p.DecodeStrict(&preserved))
+	assert.Equal(t, "v2", preserved.Name)
+	assert.Equal(t, 9090, preserved.Port)
+}
+
+func TestFileProvider_ConcurrentWatchAndDecodeStrict(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "app.yml")
+	require.NoError(t, os.WriteFile(path, []byte("name: v0\nport: 1\ncount: 1\n"), 0o600))
+
+	p := New()
+	p.AddPath(dir)
+	require.NoError(t, p.Load())
+
+	stopWatch, err := p.Watch(context.Background(), WatchOptions{Debounce: 5 * time.Millisecond})
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		stopWatch()
+		waitDone(t, p.Done())
+	})
+
+	const rounds = 100
+	stopCh := make(chan struct{})
+	var readersWg sync.WaitGroup
+	var writersWg sync.WaitGroup
+	var torn atomic.Bool
+
+	for i := 0; i < 2; i++ {
+		readersWg.Add(1)
+		go func() {
+			defer readersWg.Done()
+			for {
+				select {
+				case <-stopCh:
+					return
+				default:
+					_ = p.Load()
+				}
+			}
+		}()
+	}
+
+	for i := 0; i < 4; i++ {
+		readersWg.Add(1)
+		go func() {
+			defer readersWg.Done()
+			for {
+				select {
+				case <-stopCh:
+					return
+				default:
+					var cfg strictDecodeConfig
+					if decErr := p.DecodeStrict(&cfg); decErr == nil {
+						if cfg.Port != int(cfg.Count) || cfg.Name != fmt.Sprintf("v%d", cfg.Port-1) {
+							torn.Store(true)
+						}
+					}
+					_ = p.Content()
+				}
+			}
+		}()
+	}
+
+	writersWg.Add(1)
+	go func() {
+		defer writersWg.Done()
+		tmpPath := filepath.Join(dir, "app.yml.tmp")
+		for i := 1; i <= rounds; i++ {
+			var body string
+			if i%10 == 0 && i < rounds {
+				body = "port: [broken\n"
+			} else {
+				body = fmt.Sprintf("name: v%d\nport: %d\ncount: %d\n", i, i+1, i+1)
+			}
+			_ = os.WriteFile(tmpPath, []byte(body), 0o600)
+			_ = os.Rename(tmpPath, path)
+		}
+		close(stopCh)
+	}()
+
+	writersWg.Wait()
+	readersWg.Wait()
+
+	assert.False(t, torn.Load())
+	require.NoError(t, p.Load())
+
+	var final strictDecodeConfig
+	require.NoError(t, p.DecodeStrict(&final))
+	assert.Equal(t, fmt.Sprintf("v%d", rounds), final.Name)
+	assert.Equal(t, rounds+1, final.Port)
+	assert.Equal(t, strictPositiveInt(rounds+1), final.Count)
+}
+
+func TestFileProvider_DecodeStrict_PreservesState(t *testing.T) {
+	t.Parallel()
+
+	p := New()
+	raw := "name: svc\nport: 8080\n"
+	require.NoError(t, p.LoadContent(raw))
+
+	beforeContent := p.Content()
+	beforePort, err := p.Get("port")
+	require.NoError(t, err)
+
+	var okCfg strictDecodeConfig
+	require.NoError(t, p.DecodeStrict(&okCfg))
+	assert.Equal(t, "svc", okCfg.Name)
+	assert.Equal(t, 8080, okCfg.Port)
+
+	var failCfg struct {
+		Port string `yaml:"port"`
+	}
+	require.Error(t, p.DecodeStrict(&failCfg))
+
+	assert.Equal(t, beforeContent, p.Content())
+	afterPort, err := p.Get("port")
+	require.NoError(t, err)
+	assert.Equal(t, beforePort, afterPort)
+
+	emptyProvider := New()
+	require.NoError(t, emptyProvider.LoadContent(""))
+	kept := strictDecodeConfig{Name: "kept", Port: 1234}
+	require.NoError(t, emptyProvider.DecodeStrict(&kept))
+	assert.Equal(t, strictDecodeConfig{Name: "kept", Port: 1234}, kept)
+
+	root, err := emptyProvider.Get("")
+	require.NoError(t, err)
+	assert.Equal(t, map[string]interface{}{}, root)
+	assert.Equal(t, "", emptyProvider.Content())
 }

@@ -48,6 +48,16 @@ err := config.Scan("web", &web)       // 忽略未知鍵
 err = config.ScanStrict("web", &web) // 若設定檔出現未定義的鍵則回傳錯誤
 ```
 
+若需要保留 `yaml` tag、`,inline`、自訂 `UnmarshalYAML`、嚴格型別檢查（不進行弱型別轉換）與 YAML 行號，或需以 `*yaml.Node` 檢查原始節點樹，可直接對獨立的 `file.FileProvider` 呼叫 `DecodeStrict`（不經全域 `config`，也不影響既有的 `Scan`／`ScanStrict`）：
+```go
+type AppConfig struct {
+	Web WebYAML `yaml:"web"`
+}
+
+var app AppConfig
+err := fileProvider.DecodeStrict(&app) // 使用 go.yaml.in/yaml/v4 Decoder + KnownFields(true)
+```
+
 3. 監看檔案變更並可停止
 ```go
 removeListener := config.AddChangeListener(func() error {

@@ -1477,3 +1477,53 @@ func TestAddChangeListener_ReenterAddAndRemoveInsideListenerDoesNotDeadlock(t *t
 	}
 	assert.Equal(t, before, innerCalls.Load())
 }
+
+func TestScanStrictAndFileDecodeStrictCoexist(t *testing.T) {
+	cleanupProviders(t)
+	config.RemoveAllPrividers()
+
+	type inlineTune struct {
+		Tune int `yaml:"tune"`
+	}
+	type strictDoc struct {
+		Web  Web        `yaml:"web"`
+		Tune inlineTune `yaml:",inline"`
+	}
+
+	fp := file.New()
+	raw := "web:\n  port: \"8080\"\n  ping: \"true\"\ntune: 7\n"
+	require.NoError(t, fp.LoadContent(raw))
+	config.AddProvider(fp)
+
+	var scanWeb Web
+	require.NoError(t, config.Scan("web", &scanWeb))
+	assert.Equal(t, 8080, scanWeb.Port)
+	assert.True(t, scanWeb.Ping)
+
+	var strictScanWeb Web
+	require.NoError(t, config.ScanStrict("web", &strictScanWeb))
+	assert.Equal(t, 8080, strictScanWeb.Port)
+	assert.True(t, strictScanWeb.Ping)
+
+	var doc strictDoc
+	err := fp.DecodeStrict(&doc)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "into int")
+	assert.Contains(t, err.Error(), "line 2")
+
+	fp2 := file.New()
+	require.NoError(t, fp2.LoadContent("web:\n  port: 8080\n  ping: true\ntune: 7\n"))
+	var doc2 strictDoc
+	require.NoError(t, fp2.DecodeStrict(&doc2))
+	assert.Equal(t, 8080, doc2.Web.Port)
+	assert.True(t, doc2.Web.Ping)
+	assert.Equal(t, 7, doc2.Tune.Tune)
+
+	var afterScanWeb Web
+	require.NoError(t, config.ScanStrict("web", &afterScanWeb))
+	assert.Equal(t, 8080, afterScanWeb.Port)
+	contentVal, err := fp.Get("tune")
+	require.NoError(t, err)
+	assert.Equal(t, 7, contentVal)
+	assert.Equal(t, "web:\n  port: \"8080\"\n  ping: \"true\"\ntune: 7", fp.Content())
+}

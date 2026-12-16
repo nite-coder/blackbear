@@ -1,12 +1,14 @@
 package file
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -29,6 +31,9 @@ const (
 	// DefaultWatchDebounce is the default trailing quiet period used by Watch.
 	DefaultWatchDebounce = 2 * time.Second
 )
+
+// ErrNotLoaded is returned when DecodeStrict is called before any content has been successfully loaded.
+var ErrNotLoaded = errors.New("config: file provider not loaded")
 
 type watchState uint8
 
@@ -124,6 +129,42 @@ func (p *FileProvider) Content() string {
 	p.rwMutex.RLock()
 	defer p.rwMutex.RUnlock()
 	return string(p.content)
+}
+
+// DecodeStrict decodes the most recently successfully loaded raw content into target using a
+// go.yaml.in/yaml/v4 Decoder with KnownFields(true). Because YAML is a superset of JSON, JSON
+// content is decoded with the same strict YAML decoder.
+//
+// If the loaded content is empty (or contains only whitespace/comments so the YAML decoder
+// returns io.EOF), DecodeStrict leaves target unchanged and returns nil. It returns ErrNotLoaded
+// if no content has been successfully loaded yet, and returns an error if target is nil. Any
+// other YAML decode error (including line numbers and type details) is returned as-is.
+func (p *FileProvider) DecodeStrict(target any) error {
+	if p == nil {
+		return ErrNotLoaded
+	}
+	if target == nil {
+		return errors.New("config: nil decode target")
+	}
+
+	p.rwMutex.RLock()
+	loaded := len(p.contentHash) > 0
+	raw := bytes.Clone(p.content)
+	p.rwMutex.RUnlock()
+
+	if !loaded {
+		return ErrNotLoaded
+	}
+
+	dec := yaml.NewDecoder(bytes.NewReader(raw))
+	dec.KnownFields(true)
+	if err := dec.Decode(target); err != nil {
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		return err
+	}
+	return nil
 }
 
 // NotifyChange return a channel and notify you when file be changed.
