@@ -2691,9 +2691,18 @@ func TestWatch_TargetDirRemovalCancelsPendingReloadInSynctest(t *testing.T) {
 
 		watchErr := <-errCh
 		assert.Contains(t, watchErr.Error(), "watch target directory removed")
+
+		<-time.After(100 * time.Millisecond)
+		synctest.Wait()
+
 		select {
 		case extraErr := <-errCh:
 			t.Fatalf("unexpected second error: %v", extraErr)
+		default:
+		}
+		select {
+		case <-changed:
+			t.Fatal("unexpected change event after target directory removal")
 		default:
 		}
 
@@ -2764,6 +2773,11 @@ func TestWatch_RemovedTargetDirSameNameInLinkDirIgnored(t *testing.T) {
 	t.Cleanup(func() {
 		goleak.VerifyNone(t)
 	})
+	cleanupProviders(t)
+	t.Cleanup(func() {
+		config.OnChangedEvent(nil)
+	})
+	config.RemoveAllPrividers()
 
 	root := t.TempDir()
 	linkDir := filepath.Join(root, "conf")
@@ -2775,36 +2789,76 @@ func TestWatch_RemovedTargetDirSameNameInLinkDirIgnored(t *testing.T) {
 	require.NoError(t, os.WriteFile(targetFile, []byte("a: 1\n"), 0o600))
 	require.NoError(t, os.Symlink(targetFile, filepath.Join(linkDir, "app.yml")))
 
-	errCh := make(chan error, 8)
-	var errCount atomic.Int64
-	p, changed, count, _ := setupWatchedConfig(t, linkDir, WatchOptions{
-		Debounce: 20 * time.Millisecond,
-		OnError: func(watchErr error) {
-			errCount.Add(1)
-			errCh <- watchErr
-		},
+	synctest.Test(t, func(t *testing.T) {
+		w := newStubDirWatcher()
+		p := New()
+		p.AddPath(linkDir)
+		p.newWatcher = func() (dirWatcher, error) {
+			return w, nil
+		}
+		require.NoError(t, p.Load())
+
+		var count atomic.Int64
+		changed := make(chan struct{}, 8)
+		config.OnChangedEvent(func() error {
+			count.Add(1)
+			changed <- struct{}{}
+			return nil
+		})
+		stopAdd, addDone := config.AddProviderWithContext(context.Background(), p)
+
+		errCh := make(chan error, 8)
+		var errCount atomic.Int64
+		stopWatch, err := p.Watch(context.Background(), WatchOptions{
+			Debounce: 20 * time.Millisecond,
+			OnError: func(watchErr error) {
+				errCount.Add(1)
+				errCh <- watchErr
+			},
+		})
+		require.NoError(t, err)
+		defer func() {
+			stopWatch()
+			stopAdd()
+			<-p.Done()
+			<-addDone
+			config.RemoveAllPrividers()
+			_ = config.WaitProviders(context.Background())
+		}()
+
+		require.NoError(t, os.RemoveAll(targetDir))
+		w.eventsCh <- fsnotify.Event{Name: targetDir, Op: fsnotify.Remove}
+		synctest.Wait()
+
+		watchErr := <-errCh
+		assert.Contains(t, watchErr.Error(), "watch target directory removed")
+
+		errCountAfterRemove := errCount.Load()
+		sameNameInLinkDir := filepath.Join(linkDir, "real.yml")
+		require.NoError(t, os.WriteFile(sameNameInLinkDir, []byte("a: 999\n"), 0o600))
+		w.eventsCh <- fsnotify.Event{Name: sameNameInLinkDir, Op: fsnotify.Create}
+		synctest.Wait()
+		require.NoError(t, os.WriteFile(sameNameInLinkDir, []byte("a: 998\n"), 0o600))
+		w.eventsCh <- fsnotify.Event{Name: sameNameInLinkDir, Op: fsnotify.Write}
+		synctest.Wait()
+
+		<-time.After(100 * time.Millisecond)
+		synctest.Wait()
+		assert.Equal(t, errCountAfterRemove, errCount.Load())
+		assert.Equal(t, int64(0), count.Load())
+
+		require.NoError(t, os.MkdirAll(targetDir, 0o750))
+		require.NoError(t, os.WriteFile(targetFile, []byte("a: 2\n"), 0o600))
+		otherFile := filepath.Join(linkDir, "other.yml")
+		require.NoError(t, os.WriteFile(otherFile, []byte("x: 1\n"), 0o600))
+		w.eventsCh <- fsnotify.Event{Name: otherFile, Op: fsnotify.Create}
+		synctest.Wait()
+
+		<-changed
+		val, err := p.Get("a")
+		require.NoError(t, err)
+		assert.Equal(t, 2, val)
+		assert.Equal(t, int64(1), count.Load())
+		assert.Equal(t, errCountAfterRemove, errCount.Load())
 	})
-
-	require.NoError(t, os.RemoveAll(targetDir))
-	waitForTargetDirRemovedError(t, errCh)
-
-	errCountAfterRemove := errCount.Load()
-	sameNameInLinkDir := filepath.Join(linkDir, "real.yml")
-	require.NoError(t, os.WriteFile(sameNameInLinkDir, []byte("a: 999\n"), 0o600))
-	require.NoError(t, os.WriteFile(sameNameInLinkDir, []byte("a: 998\n"), 0o600))
-
-	assert.Never(t, func() bool {
-		return errCount.Load() > errCountAfterRemove || count.Load() > 0
-	}, 60*time.Millisecond, 5*time.Millisecond)
-
-	require.NoError(t, os.MkdirAll(targetDir, 0o750))
-	require.NoError(t, os.WriteFile(targetFile, []byte("a: 2\n"), 0o600))
-	require.NoError(t, os.WriteFile(filepath.Join(linkDir, "other.yml"), []byte("x: 1\n"), 0o600))
-
-	waitForEvent(t, changed)
-	val, err := p.Get("a")
-	require.NoError(t, err)
-	assert.Equal(t, 2, val)
-	assert.Equal(t, int64(1), count.Load())
-	assert.Equal(t, errCountAfterRemove, errCount.Load())
 }
