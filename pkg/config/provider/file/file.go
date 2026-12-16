@@ -17,7 +17,7 @@ import (
 	"github.com/fsnotify/fsnotify"
 	"github.com/nite-coder/blackbear/pkg/cast"
 	"github.com/nite-coder/blackbear/pkg/config"
-	"gopkg.in/yaml.v3"
+	"go.yaml.in/yaml/v4"
 )
 
 type ConfigType string

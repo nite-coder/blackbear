@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1635,4 +1636,85 @@ func TestFileProvider_ConcurrentLoadAndRead(t *testing.T) {
 
 	writersWg.Wait()
 	readersWg.Wait()
+}
+
+func TestLoadContent_YAMLTypesCompatibility(t *testing.T) {
+	t.Parallel()
+
+	sample := `
+nested:
+  k1: v1
+  sub:
+    k2: 2
+arr:
+  - 1
+  - two
+  - three: 3
+int_pos: 42
+int_neg: -7
+int_zero: 0
+float_val: 3.14159
+bool_true: true
+bool_false: false
+yes_word: yes
+no_word: no
+on_word: on
+off_word: off
+quoted_yes: "yes"
+null_val: null
+tilde_null: ~
+empty_str: ""
+literal_block: |
+  line1
+  line2
+folded_block: >
+  folded1
+  folded2
+ts_unquoted: 2026-12-16T10:00:00Z
+date_unquoted: 2026-12-16
+ts_quoted: "2026-12-16T10:00:00Z"
+`
+
+	p := New()
+	require.NoError(t, p.LoadContent(sample))
+
+	expected := map[string]interface{}{
+		"nested": map[string]interface{}{
+			"k1": "v1",
+			"sub": map[string]interface{}{
+				"k2": 2,
+			},
+		},
+		"arr": []interface{}{
+			1,
+			"two",
+			map[string]interface{}{
+				"three": 3,
+			},
+		},
+		"int_pos":       42,
+		"int_neg":       -7,
+		"int_zero":      0,
+		"float_val":     3.14159,
+		"bool_true":     true,
+		"bool_false":    false,
+		"yes_word":      "yes",
+		"no_word":       "no",
+		"on_word":       "on",
+		"off_word":      "off",
+		"quoted_yes":    "yes",
+		"null_val":      nil,
+		"tilde_null":    nil,
+		"empty_str":     "",
+		"literal_block": "line1\nline2\n",
+		"folded_block":  "folded1 folded2\n",
+		"ts_unquoted":   time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC),
+		"date_unquoted": time.Date(2026, 12, 16, 0, 0, 0, 0, time.UTC),
+		"ts_quoted":     "2026-12-16T10:00:00Z",
+	}
+
+	raw, err := p.Get("")
+	require.NoError(t, err)
+	assert.True(t, reflect.DeepEqual(expected, raw), "got %#v, want %#v", raw, expected)
+	t.Logf("yaml_cache_snapshot: %#v", raw)
 }
