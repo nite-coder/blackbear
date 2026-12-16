@@ -112,13 +112,14 @@ func OnChangedEvent(event ChangedEvent) {
 	cfg.rwMutex.Unlock()
 }
 
-// AddChangeListener registers a callback invoked in registration order whenever any provider
-// notifies a config change, and returns a function that removes only this listener.
-// Calling the returned remove function is safe from any goroutine (including inside a
-// listener) and idempotent; it cancels without waiting with time.Timer.Stop /
-// context.AfterFunc semantics: no new invocation passes the locked cancellation check after
-// remove returns, and at most one invocation that already passed the check before remove
-// returns can run to completion. Passing nil returns a no-op remove function.
+// AddChangeListener registers a callback invoked in registration order per provider forwarding
+// goroutine whenever that provider notifies a config change, and returns a function that removes
+// only this listener. Each registered provider forwards notifications independently, so
+// registration-order sequential execution and the locked cancellation check (time.Timer.Stop /
+// context.AfterFunc semantics: no new invocation passes the check after remove returns, and at
+// most one already-checked invocation per provider forwarding goroutine can run to completion)
+// apply per provider. Calling remove is safe from any goroutine (including inside a listener)
+// and idempotent; it cancels without waiting. Passing nil returns a no-op remove function.
 func AddChangeListener(event ChangedEvent) func() {
 	if event == nil {
 		return func() {}

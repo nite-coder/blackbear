@@ -1329,7 +1329,11 @@ func TestAddChangeListener_RemoveDoesNotStartAfterReturn(t *testing.T) {
 	}
 }
 
-func TestAddChangeListener_ConcurrentRegisterRemoveAndNotify(t *testing.T) {
+// TestAddChangeListener_ConcurrentRegisterRemoveNoRace verifies that concurrent
+// AddChangeListener, remove, and provider notifications execute without data races
+// or deadlocks. Post-remove invocation semantics are verified by
+// TestAddChangeListener_RemoveDoesNotStartAfterReturn.
+func TestAddChangeListener_ConcurrentRegisterRemoveNoRace(t *testing.T) {
 	defer goleak.VerifyNone(t)
 	cleanupProviders(t)
 	config.RemoveAllPrividers()
@@ -1362,34 +1366,40 @@ func TestAddChangeListener_ConcurrentRegisterRemoveAndNotify(t *testing.T) {
 
 	const workers = 4
 	const iterations = 100
-	var exceeded atomic.Bool
 	var wg sync.WaitGroup
 	for w := 0; w < workers; w++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			for i := 0; i < iterations; i++ {
-				var removed atomic.Bool
-				var afterRemove atomic.Int64
 				remove := config.AddChangeListener(func() error {
 					totalCalls.Add(1)
-					if removed.Load() {
-						afterRemove.Add(1)
-					}
 					return nil
 				})
 				stub.ch <- true
 				remove()
-				removed.Store(true)
 				stub.ch <- true
-				if afterRemove.Load() > 1 {
-					exceeded.Store(true)
-				}
 			}
 		}()
 	}
 	wg.Wait()
-	assert.False(t, exceeded.Load())
+
+	var barrierOnce sync.Once
+	barrierDone := make(chan struct{})
+	removeBarrier := config.AddChangeListener(func() error {
+		barrierOnce.Do(func() {
+			close(barrierDone)
+		})
+		return nil
+	})
+	defer removeBarrier()
+
+	stub.ch <- true
+	select {
+	case <-barrierDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for final barrier listener")
+	}
 	assert.Greater(t, totalCalls.Load(), int64(0))
 }
 

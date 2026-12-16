@@ -491,6 +491,7 @@ type watchTargets struct {
 	targetPath       string
 	targetName       string
 	watchedTargetDir string
+	targetInLinkDir  bool
 	isSymlink        bool
 	resolveFailed    bool
 }
@@ -518,8 +519,9 @@ func initWatchTargets(configPath string, watcher dirWatcher) (*watchTargets, err
 		return nil, err
 	}
 
+	targetInLinkDir := sameDir(linkDir, targetDir)
 	watchedTargetDir := ""
-	if !sameDir(linkDir, targetDir) {
+	if !targetInLinkDir {
 		if err := watcher.Add(targetDir); err != nil {
 			return nil, err
 		}
@@ -533,6 +535,7 @@ func initWatchTargets(configPath string, watcher dirWatcher) (*watchTargets, err
 		targetPath:       targetPath,
 		targetName:       targetName,
 		watchedTargetDir: watchedTargetDir,
+		targetInLinkDir:  targetInLinkDir,
 		isSymlink:        isSymlink,
 	}, nil
 }
@@ -560,8 +563,9 @@ func (t *watchTargets) reResolve(watcher dirWatcher) (changed bool, swapErr erro
 	resolved = filepath.Clean(resolved)
 
 	newTargetDir := filepath.Dir(resolved)
+	newTargetInLinkDir := sameDir(t.linkDir, newTargetDir)
 	newWatchedDir := ""
-	if !sameDir(t.linkDir, newTargetDir) {
+	if !newTargetInLinkDir {
 		newWatchedDir = newTargetDir
 	}
 
@@ -579,6 +583,7 @@ func (t *watchTargets) reResolve(watcher dirWatcher) (changed bool, swapErr erro
 
 	changed = resolved != t.targetPath || t.resolveFailed
 	t.resolveFailed = false
+	t.targetInLinkDir = newTargetInLinkDir
 	t.targetPath = resolved
 	t.targetName = filepath.Base(resolved)
 
@@ -621,7 +626,7 @@ func (t *watchTargets) handleEvent(event fsnotify.Event, watcher dirWatcher) (re
 			}
 		}
 
-		return t.watchedTargetDir == "" && base == t.targetName, nil
+		return t.targetInLinkDir && base == t.targetName, nil
 	}
 
 	if t.watchedTargetDir != "" && dir == t.watchedTargetDir {
