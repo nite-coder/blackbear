@@ -115,9 +115,10 @@ func OnChangedEvent(event ChangedEvent) {
 // AddChangeListener registers a callback invoked in registration order whenever any provider
 // notifies a config change, and returns a function that removes only this listener.
 // Calling the returned remove function is safe from any goroutine (including inside a
-// listener) and idempotent; it cancels without waiting, and no new invocation of this
-// listener will start after remove returns (an invocation already started before remove
-// returns runs to completion). Passing nil returns a no-op remove function.
+// listener) and idempotent; it cancels without waiting with time.Timer.Stop /
+// context.AfterFunc semantics: no new invocation passes the locked cancellation check after
+// remove returns, and at most one invocation that already passed the check before remove
+// returns can run to completion. Passing nil returns a no-op remove function.
 func AddChangeListener(event ChangedEvent) func() {
 	if event == nil {
 		return func() {}

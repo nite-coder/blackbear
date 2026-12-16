@@ -71,7 +71,7 @@ defer func() {
 }()
 ```
 
-- `config.AddChangeListener(fn)` 可在同一行程登記多個變更監聽者，並回傳只取消該監聽者的 `remove()`（傳入 `nil` 回傳 no-op）。`remove()` 具冪等性、可在任何 goroutine（含回呼內）呼叫且不等待；返回後不再開始呼叫該監聽者，返回前已開始的那一次仍會執行完。每次事件依登記順序呼叫當下所有監聽者，單一監聽者回傳錯誤（照舊丟棄）不影響後續監聽者；因同一次事件為循序呼叫，一個監聽者執行很久會延後排在後面的監聽者，故監聽者應只送訊號、不做長工作。`config.OnChangedEvent(fn)` 仍保留相容性，可與 `AddChangeListener` 並存。
+- `config.AddChangeListener(fn)` 可在同一行程登記多個變更監聽者，並回傳只取消該監聽者的 `remove()`（傳入 `nil` 回傳 no-op）。`remove()` 具冪等性、可在任何 goroutine（含回呼內）呼叫且不等待；其取消語意與 `time.Timer.Stop`、`context.AfterFunc` 相同，若某次呼叫已在 `remove()` 返回前通過鎖內尚未取消的檢查（至多一次），該次仍會在返回後執行完，返回後不會再有新呼叫通過該檢查。每次事件依登記順序呼叫當下所有監聽者，單一監聽者回傳錯誤（照舊丟棄）不影響後續監聽者；因同一次事件為循序呼叫，一個監聽者執行很久會延後排在後面的監聽者，故監聽者應只送訊號、不做長工作。`config.OnChangedEvent(fn)` 仍保留相容性，可與 `AddChangeListener` 並存。
 - `stopWatch()`、`stopAdd()` 與 `RemoveAllPrividers()` 只取消而不等待，在任何 goroutine（包括變更回呼或 `OnError` 回呼內，或多個 provider 互相停止）呼叫皆立即返回；回呼在鎖內通過「尚未取消」檢查後才釋放鎖並執行。若某次回呼已在 `stop` 返回前通過鎖內檢查（每個監看或轉送實例至多一次），即使已於鎖後釋放鎖且尚未進入回呼函式，該次仍會執行，語意與 `time.Timer.Stop`、`context.AfterFunc` 相同；要確定回呼已完全結束，請在回呼之外等待完成訊號。
 - `stopWatch()` 只停止產生新的檔案變更事件與 `OnError` 回呼，不會擋住已送進 `NotifyChange()` channel 的事件；已送進 `Configuration` 的事件由 `AddProviderWithContext` 回傳的 `stopAdd()`（或 `RemoveAllPrividers()`）停止轉送。
 - 若要在回呼之外等待背景 goroutine 完全退出，可等待 `fileProvider.Done()`（僅在 `Watch` 成功啟動的監看結束後關閉；未呼叫 `Watch` 或 `Watch` 失敗回傳錯誤時不會關閉）、`AddProviderWithContext` 回傳的 `done` channel，或呼叫 `config.WaitProviders(ctx)`。

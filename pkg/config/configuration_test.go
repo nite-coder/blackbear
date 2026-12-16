@@ -1341,6 +1341,25 @@ func TestAddChangeListener_ConcurrentRegisterRemoveAndNotify(t *testing.T) {
 		waitDone(t, done)
 	}()
 
+	var firstCalledOnce sync.Once
+	firstCalled := make(chan struct{})
+	var totalCalls atomic.Int64
+	removeFirst := config.AddChangeListener(func() error {
+		totalCalls.Add(1)
+		firstCalledOnce.Do(func() {
+			close(firstCalled)
+		})
+		return nil
+	})
+	defer removeFirst()
+
+	stub.ch <- true
+	select {
+	case <-firstCalled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for initial listener call")
+	}
+
 	const workers = 4
 	const iterations = 100
 	var exceeded atomic.Bool
@@ -1353,21 +1372,16 @@ func TestAddChangeListener_ConcurrentRegisterRemoveAndNotify(t *testing.T) {
 				var removed atomic.Bool
 				var afterRemove atomic.Int64
 				remove := config.AddChangeListener(func() error {
+					totalCalls.Add(1)
 					if removed.Load() {
 						afterRemove.Add(1)
 					}
 					return nil
 				})
-				select {
-				case stub.ch <- true:
-				default:
-				}
+				stub.ch <- true
 				remove()
 				removed.Store(true)
-				select {
-				case stub.ch <- true:
-				default:
-				}
+				stub.ch <- true
 				if afterRemove.Load() > 1 {
 					exceeded.Store(true)
 				}
@@ -1376,4 +1390,80 @@ func TestAddChangeListener_ConcurrentRegisterRemoveAndNotify(t *testing.T) {
 	}
 	wg.Wait()
 	assert.False(t, exceeded.Load())
+	assert.Greater(t, totalCalls.Load(), int64(0))
+}
+
+func TestAddChangeListener_ReenterAddAndRemoveInsideListenerDoesNotDeadlock(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	cleanupProviders(t)
+	config.RemoveAllPrividers()
+
+	stub := newStubProvider(map[string]interface{}{"k": "v1"})
+	stop, done := config.AddProviderWithContext(context.Background(), stub)
+	defer func() {
+		stop()
+		waitDone(t, done)
+	}()
+
+	var innerCalls atomic.Int64
+	reentered := make(chan struct{})
+	var removeInnerMu sync.Mutex
+	var removeInner func()
+	var once sync.Once
+
+	removeOuter := config.AddChangeListener(func() error {
+		once.Do(func() {
+			r := config.AddChangeListener(func() error {
+				innerCalls.Add(1)
+				return nil
+			})
+			removeInnerMu.Lock()
+			removeInner = r
+			removeInnerMu.Unlock()
+			_, _ = config.String("k")
+			close(reentered)
+		})
+		return nil
+	})
+	defer removeOuter()
+
+	stub.ch <- true
+	select {
+	case <-reentered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for reentrant AddChangeListener inside listener")
+	}
+
+	stub.ch <- true
+	require.Eventually(t, func() bool {
+		return innerCalls.Load() >= 1
+	}, 2*time.Second, 5*time.Millisecond)
+
+	removeInnerMu.Lock()
+	r := removeInner
+	removeInnerMu.Unlock()
+	r()
+
+	before := innerCalls.Load()
+	removeAndWait := make(chan struct{})
+	var removeFromListenerOnce sync.Once
+	removeOuter2 := config.AddChangeListener(func() error {
+		removeFromListenerOnce.Do(func() {
+			r2 := config.AddChangeListener(func() error {
+				return nil
+			})
+			r2()
+			close(removeAndWait)
+		})
+		return nil
+	})
+	defer removeOuter2()
+
+	stub.ch <- true
+	select {
+	case <-removeAndWait:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for AddChangeListener+remove inside listener")
+	}
+	assert.Equal(t, before, innerCalls.Load())
 }

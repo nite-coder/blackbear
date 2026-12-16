@@ -491,6 +491,7 @@ type watchTargets struct {
 	targetPath       string
 	targetName       string
 	watchedTargetDir string
+	isSymlink        bool
 	resolveFailed    bool
 }
 
@@ -498,6 +499,12 @@ func initWatchTargets(configPath string, watcher dirWatcher) (*watchTargets, err
 	linkPath := filepath.Clean(configPath)
 	linkDir := filepath.Dir(linkPath)
 	linkName := filepath.Base(linkPath)
+
+	linfo, err := os.Lstat(linkPath)
+	if err != nil {
+		return nil, err
+	}
+	isSymlink := linfo.Mode()&os.ModeSymlink != 0
 
 	resolved, err := filepath.EvalSymlinks(linkPath)
 	if err != nil {
@@ -526,6 +533,7 @@ func initWatchTargets(configPath string, watcher dirWatcher) (*watchTargets, err
 		targetPath:       targetPath,
 		targetName:       targetName,
 		watchedTargetDir: watchedTargetDir,
+		isSymlink:        isSymlink,
 	}, nil
 }
 
@@ -550,10 +558,6 @@ func (t *watchTargets) reResolve(watcher dirWatcher) (changed bool, swapErr erro
 		return false, nil, err
 	}
 	resolved = filepath.Clean(resolved)
-	changed = resolved != t.targetPath || t.resolveFailed
-	t.resolveFailed = false
-	t.targetPath = resolved
-	t.targetName = filepath.Base(resolved)
 
 	newTargetDir := filepath.Dir(resolved)
 	newWatchedDir := ""
@@ -564,7 +568,7 @@ func (t *watchTargets) reResolve(watcher dirWatcher) (changed bool, swapErr erro
 	if newWatchedDir != t.watchedTargetDir {
 		if newWatchedDir != "" {
 			if addErr := watcher.Add(newWatchedDir); addErr != nil {
-				return changed, addErr, nil
+				return false, addErr, nil
 			}
 		}
 		if t.watchedTargetDir != "" {
@@ -572,6 +576,11 @@ func (t *watchTargets) reResolve(watcher dirWatcher) (changed bool, swapErr erro
 		}
 		t.watchedTargetDir = newWatchedDir
 	}
+
+	changed = resolved != t.targetPath || t.resolveFailed
+	t.resolveFailed = false
+	t.targetPath = resolved
+	t.targetName = filepath.Base(resolved)
 
 	return changed, nil, nil
 }
@@ -590,7 +599,17 @@ func (t *watchTargets) handleEvent(event fsnotify.Event, watcher dirWatcher) (re
 		if direct || event.Has(fsnotify.Create|fsnotify.Rename|fsnotify.Remove) {
 			wasFailed := t.resolveFailed
 			changed, swapErr, resolveErr := t.reResolve(watcher)
+			if swapErr != nil {
+				t.resolveFailed = true
+				if !wasFailed {
+					return false, swapErr
+				}
+				return false, nil
+			}
 			if resolveErr != nil {
+				if !t.isSymlink {
+					return direct, nil
+				}
 				t.resolveFailed = true
 				if !wasFailed || (direct && event.Has(fsnotify.Create|fsnotify.Rename|fsnotify.Write)) {
 					return false, resolveErr
@@ -598,7 +617,7 @@ func (t *watchTargets) handleEvent(event fsnotify.Event, watcher dirWatcher) (re
 				return false, nil
 			}
 			if direct || changed {
-				return true, swapErr
+				return true, nil
 			}
 		}
 
@@ -651,6 +670,18 @@ func (p *FileProvider) watchLoop(
 				p.reportWatchError(ctx, opts, fmt.Errorf("config: watch directory removed: %s", targets.linkDir))
 				return
 			}
+			if targets.watchedTargetDir != "" && isWatchedDirRemoved(event, targets.watchedTargetDir) {
+				removedDir := targets.watchedTargetDir
+				_ = watcher.Remove(removedDir)
+				targets.watchedTargetDir = ""
+				targets.resolveFailed = true
+				if timer != nil {
+					stopAndDrainTimer(timer)
+					timerC = nil
+				}
+				p.reportWatchError(ctx, opts, fmt.Errorf("config: watch target directory removed: %s", removedDir))
+				continue
+			}
 			reload, watchErr := targets.handleEvent(event, watcher)
 			if watchErr != nil {
 				p.reportWatchError(ctx, opts, watchErr)
@@ -667,12 +698,20 @@ func (p *FileProvider) watchLoop(
 			p.reportWatchError(ctx, opts, err)
 			if errors.Is(err, fsnotify.ErrEventOverflow) {
 				_, swapErr, resolveErr := targets.reResolve(watcher)
-				if resolveErr != nil {
+				if swapErr != nil {
 					targets.resolveFailed = true
+					p.reportWatchError(ctx, opts, swapErr)
 					continue
 				}
-				if swapErr != nil {
-					p.reportWatchError(ctx, opts, swapErr)
+				if resolveErr != nil {
+					if targets.isSymlink {
+						targets.resolveFailed = true
+						p.reportWatchError(ctx, opts, resolveErr)
+						continue
+					}
+					timer = resetDebounceTimer(timer, debounce)
+					timerC = timer.C
+					continue
 				}
 				timer = resetDebounceTimer(timer, debounce)
 				timerC = timer.C
